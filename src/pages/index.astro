@@ -9,6 +9,7 @@ const posts = (await getCollection('blog')).sort(
 // 分类：顺序、图标、一句话描述、锚点（供左侧专题目录跳转）
 const cats = [
   { key: '大模型',   icon: '🧠', anchor: 'llm',      desc: '图解大模型 / Transformer / 自注意力与推理——招牌图解系列' },
+  { key: 'vLLM 调度', icon: '⚙️', anchor: 'vllm-sched', desc: 'vLLM 源码精讲系列：块分配、调度器、前缀缓存与昇腾适配（9 篇）' },
   { key: '机器学习', icon: '🤖', anchor: 'ml',       desc: '西瓜书笔记、归一化等数学基础与图解' },
   { key: '大数据',   icon: '📊', anchor: 'bigdata',  desc: 'Hadoop 生态与 Hive 数仓系统学习笔记' },
   { key: '网络与安全', icon: '🔒', anchor: 'netsec', desc: 'TCP 协议、密码学与网络安全' },

@@ -18,7 +18,7 @@ const allPosts = (await getCollection('blog')).sort(
   (a, b) => b.data.date.valueOf() - a.data.date.valueOf()
 );
 const catIcon: Record<string, string> = {
-  '大模型': '🧠', '机器学习': '🤖', '大数据': '📊', '网络与安全': '🔒', '工具与其他': '🛠️',
+  '大模型': '🧠', 'vLLM 调度': '⚙️', '机器学习': '🤖', '大数据': '📊', '网络与安全': '🔒', '工具与其他': '🛠️',
 };
 const sameCatPosts = category
   ? allPosts.filter((p) => p.data.category === category)
@@ -50,6 +50,7 @@ const sideGroups: { title: string; items: NavItem[] }[] = category
         title: '文章分类',
         items: [
           { label: '🧠 大模型', href: '/#llm' },
+          { label: '⚙️ vLLM 调度', href: '/#vllm-sched' },
           { label: '🤖 机器学习', href: '/#ml' },
           { label: '📊 大数据', href: '/#bigdata' },
           { label: '🔒 网络与安全', href: '/#netsec' },

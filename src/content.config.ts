@@ -10,7 +10,7 @@ const blog = defineCollection({
     subtitle: z.string().optional(),
     date: z.coerce.date(),
     author: z.string().optional(),
-    category: z.enum(['大模型', '机器学习', '大数据', '网络与安全', '工具与其他']),
+    category: z.enum(['大模型', 'vLLM 调度', '机器学习', '大数据', '网络与安全', '工具与其他']),
     tags: z.array(z.string()).default([]),
   }),
 });
