@@ -1,0 +1,64 @@
+---
+// 图4：MiniMax Music 3 生成管道——自回归作曲（AR + RVQ）→ Flow Matching 去噪 → vocoder 出波形
+// 落点：先写谱再演奏；81 秒花在这两段，不做阶段耗时拆分
+---
+
+<figure>
+  <svg viewBox="0 0 640 298" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="mlxp4-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="24" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">先写谱，再演奏：MiniMax Music 3 的两段式生成</text>
+
+      {/* 输入 */}
+      <rect x="16" y="86" width="92" height="92" rx="10" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <text x="62" y="118" font-size="9.5" font-weight="bold" fill="#334155" text-anchor="middle">输入</text>
+      <text x="62" y="138" font-size="9" fill="#475569" text-anchor="middle">歌词</text>
+      <text x="62" y="153" font-size="8.5" fill="#94a3b8" text-anchor="middle">[verse]/[chorus]</text>
+      <text x="62" y="168" font-size="9" fill="#475569" text-anchor="middle">+ 风格 caption</text>
+
+      <line x1="110" y1="132" x2="122" y2="132" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#mlxp4-ar)"></line>
+
+      {/* 段1：自回归作曲 */}
+      <rect x="124" y="60" width="178" height="146" rx="11" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"></rect>
+      <text x="213" y="84" font-size="11.5" font-weight="bold" fill="#006377" text-anchor="middle">① 自回归逐帧作曲</text>
+      <rect x="140" y="94" width="146" height="30" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="213" y="113" font-size="9" fill="#006377" text-anchor="middle">Global LLM 8B：首个 RVQ 码本</text>
+      <rect x="140" y="130" width="146" height="30" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="213" y="149" font-size="9" fill="#006377" text-anchor="middle">Local LLM 0.6B：其余 7 个码本</text>
+      <text x="213" y="178" font-size="9" fill="#0c5f74" text-anchor="middle">RVQ 共 8 层码本，每秒 25 帧</text>
+      <text x="213" y="194" font-size="9" font-weight="bold" fill="#006377" text-anchor="middle">产物：音乐 token 序列（谱面）</text>
+
+      <line x1="304" y1="132" x2="316" y2="132" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#mlxp4-ar)"></line>
+
+      {/* 段2：Flow Matching */}
+      <rect x="318" y="60" width="150" height="146" rx="11" fill="#fffdf6" stroke="#e6a23c" stroke-width="1.6"></rect>
+      <text x="393" y="84" font-size="11.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">② Flow Matching</text>
+      <text x="393" y="106" font-size="9.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">2.4B（DiT 36 层）</text>
+      <rect x="334" y="116" width="118" height="28" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="393" y="134" font-size="9" fill="#b97a1f" text-anchor="middle">连续隐状态 + 噪声 latent</text>
+      <text x="393" y="164" font-size="9" fill="#b97a1f" text-anchor="middle">多步 Euler 去噪</text>
+      <text x="393" y="180" font-size="8.5" fill="#94a3b8" text-anchor="middle">扩散家族的现代训练目标</text>
+      <text x="393" y="196" font-size="9" font-weight="bold" fill="#b97a1f" text-anchor="middle">产物：干净的音频 latent</text>
+
+      <line x1="470" y1="132" x2="482" y2="132" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#mlxp4-ar)"></line>
+
+      {/* 段3：vocoder */}
+      <rect x="484" y="60" width="140" height="146" rx="11" fill="#f4fbf7" stroke="#0f9d68" stroke-width="1.6"></rect>
+      <text x="554" y="84" font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">③ Flow-VAE 解码</text>
+      <text x="554" y="106" font-size="9.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">vocoder 123M</text>
+      <rect x="500" y="118" width="108" height="30" rx="6" fill="#e4f5ec" stroke="#0f9d68"></rect>
+      <text x="554" y="137" font-size="9" fill="#0a7a50" text-anchor="middle">latent → 连续波形</text>
+      <text x="554" y="170" font-size="9" fill="#0a7a50" text-anchor="middle">44.1kHz 立体声 WAV</text>
+      <text x="554" y="186" font-size="8.5" fill="#94a3b8" text-anchor="middle">16bit，最长 360 秒</text>
+
+      {/* 帧/采样桥接 */}
+      <line x1="24" y1="226" x2="616" y2="226" stroke="#e2e8f0"></line>
+      <text x="320" y="248" font-size="10" fill="#334155" text-anchor="middle">帧与采样的桥接：1 个音乐帧 = 44100 ÷ 25 = <tspan font-weight="bold" fill="#006377">1764 个采样</tspan>；硬上限 9000 帧 ÷ 25 = <tspan font-weight="bold" fill="#006377">360 秒</tspan></text>
+      <text x="320" y="272" font-size="9.5" fill="#64748b" text-anchor="middle">本机单次实测：生成 20 秒音频服务端耗时约 81 秒（n=1）；帧间串行、去噪多步，机制上两段都重，不做阶段耗时拆分</text>
+    </g>
+  </svg>
+</figure>

@@ -1,0 +1,70 @@
+---
+// 图3：MLX 服务化的三种形态——自带 stdlib 服务器 / 自带 FastAPI 服务器 / 缺口自封装
+// 落点：路由覆盖不到的模态（音乐生成）才需要自己写服务
+---
+
+<figure>
+  <svg viewBox="0 0 640 360" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="mlxf3-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="24" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">MLX 服务化的三种形态：先看自带路由够不够</text>
+
+      {/* ============ 列① mlx_lm.server ============ */}
+      <rect x="18" y="44" width="190" height="264" rx="11" fill="#f7fbfc" stroke="#7ec3d8" stroke-width="1.4"></rect>
+      <text x="113" y="68" font-size="11.5" font-weight="bold" fill="#006377" text-anchor="middle">① mlx_lm.server</text>
+      <rect x="36" y="80" width="154" height="30" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="113" y="99" font-size="9" fill="#006377" text-anchor="middle">标准库 ThreadingHTTPServer</text>
+      <rect x="36" y="116" width="154" height="44" rx="6" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="113" y="134" font-size="8.5" fill="#334155" text-anchor="middle">/v1/chat/completions</text>
+      <text x="113" y="149" font-size="8.5" fill="#334155" text-anchor="middle">/v1/completions · /health</text>
+      <rect x="36" y="166" width="154" height="30" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="113" y="185" font-size="9" fill="#006377" text-anchor="middle">LLM 聊天/补全，自带批处理</text>
+      <rect x="36" y="208" width="154" height="44" rx="6" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="113" y="226" font-size="8.5" fill="#b14a4a" text-anchor="middle">官方：仅基础安全检查</text>
+      <text x="113" y="241" font-size="8.5" fill="#b14a4a" text-anchor="middle">不建议直接上生产</text>
+      <text x="113" y="272" font-size="8.5" fill="#94a3b8" text-anchor="middle">python -m 调用已弃用</text>
+      <text x="113" y="288" font-size="8.5" fill="#94a3b8" text-anchor="middle">上游 server_v2 仍实验性</text>
+
+      {/* ============ 列② mlx_audio.server ============ */}
+      <rect x="225" y="44" width="190" height="264" rx="11" fill="#fffdf6" stroke="#e6c388" stroke-width="1.4"></rect>
+      <text x="320" y="68" font-size="11.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">② mlx_audio.server</text>
+      <rect x="243" y="80" width="154" height="30" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="320" y="99" font-size="9" fill="#b97a1f" text-anchor="middle">FastAPI + 单 worker 队列</text>
+      <rect x="243" y="116" width="154" height="58" rx="6" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="320" y="134" font-size="8.5" fill="#334155" text-anchor="middle">TTS /v1/audio/speech</text>
+      <text x="320" y="149" font-size="8.5" fill="#334155" text-anchor="middle">STT /transcriptions</text>
+      <text x="320" y="164" font-size="8.5" fill="#334155" text-anchor="middle">分离 /separations · 两个 WS</text>
+      <rect x="243" y="180" width="154" height="30" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="320" y="199" font-size="9" fill="#b97a1f" text-anchor="middle">支持动态装卸模型</text>
+      <rect x="243" y="222" width="154" height="44" rx="6" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="320" y="240" font-size="8.5" font-weight="bold" fill="#b14a4a" text-anchor="middle">没有音乐生成路由</text>
+      <text x="320" y="255" font-size="8.5" fill="#b14a4a" text-anchor="middle">音乐只给 Python API / CLI</text>
+      <text x="320" y="288" font-size="8.5" fill="#94a3b8" text-anchor="middle">TTS 已有连续批处理（默认 8）</text>
+
+      {/* ============ 列③ 自封 FastAPI ============ */}
+      <rect x="432" y="44" width="190" height="264" rx="11" fill="#f4fbf7" stroke="#0f9d68" stroke-width="1.8"></rect>
+      <text x="527" y="68" font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">③ 自封 FastAPI（本文）</text>
+      <rect x="450" y="80" width="154" height="30" rx="6" fill="#e4f5ec" stroke="#0f9d68"></rect>
+      <text x="527" y="99" font-size="9" fill="#0a7a50" text-anchor="middle">FastAPI + 推理单锁</text>
+      <rect x="450" y="116" width="154" height="58" rx="6" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="527" y="134" font-size="8.5" fill="#334155" text-anchor="middle">POST 音乐任务 → 202 + job_id</text>
+      <text x="527" y="149" font-size="8.5" fill="#334155" text-anchor="middle">轮询状态 → 下载 WAV</text>
+      <text x="527" y="164" font-size="8.5" fill="#334155" text-anchor="middle">Bearer 鉴权 + 健康检查</text>
+      <rect x="450" y="180" width="154" height="30" rx="6" fill="#e4f5ec" stroke="#0f9d68"></rect>
+      <text x="527" y="199" font-size="9" fill="#0a7a50" text-anchor="middle">补内置服务器的模态缺口</text>
+      <rect x="450" y="222" width="154" height="44" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="527" y="240" font-size="8.5" fill="#b97a1f" text-anchor="middle">串行：同时只跑一个任务</text>
+      <text x="527" y="255" font-size="8.5" fill="#b97a1f" text-anchor="middle">任务态存内存，重启即失</text>
+      <text x="527" y="288" font-size="8.5" fill="#94a3b8" text-anchor="middle">与官方 broker 同一串行思路</text>
+
+      {/* 底部递进线 */}
+      <line x1="208" y1="176" x2="221" y2="176" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#mlxf3-ar)"></line>
+      <line x1="415" y1="176" x2="428" y2="176" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#mlxf3-ar)"></line>
+      <text x="320" y="334" font-size="10" fill="#64748b" text-anchor="middle">选型顺序：能用自带路由就别自己写；只有内置服务器覆盖不到的模态，才封一层薄 HTTP</text>
+    </g>
+  </svg>
+</figure>

@@ -1,0 +1,63 @@
+---
+// 图2：分立内存（PCIe 搬运）vs 统一内存（选设备不搬数据）
+// 底部加内存层级窄条：统一的是 CPU/GPU 共用一个池，不是所有存储一样快
+---
+
+<figure>
+  <svg viewBox="0 0 640 378" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="mlxu2-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+      <marker id="mlxu2-ars" markerWidth="9" markerHeight="9" refX="1.5" refY="3" orient="auto">
+        <path d="M7,0 L0,3 L7,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="24" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">统一内存：换的是「去哪拿」的指令，不是数据本身</text>
+
+      {/* ============ 上：分立内存 ============ */}
+      <text x="30" y="50" font-size="11" font-weight="bold" fill="#475569">分立内存（独显世界）</text>
+      <rect x="40" y="60" width="190" height="80" rx="10" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <text x="135" y="92" font-size="11" font-weight="bold" fill="#334155" text-anchor="middle">CPU</text>
+      <text x="135" y="114" font-size="10" fill="#475569" text-anchor="middle">系统内存 RAM</text>
+
+      <rect x="410" y="60" width="190" height="80" rx="10" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <text x="505" y="92" font-size="11" font-weight="bold" fill="#334155" text-anchor="middle">GPU</text>
+      <text x="505" y="114" font-size="10" fill="#475569" text-anchor="middle">独立显存 VRAM</text>
+
+      <line x1="246" y1="100" x2="394" y2="100" stroke="#94a3b8" stroke-width="1.6" marker-start="url(#mlxu2-ars)" marker-end="url(#mlxu2-ar)"></line>
+      <text x="320" y="90" font-size="9.5" fill="#64748b" text-anchor="middle">PCIe 总线</text>
+      <text x="320" y="124" font-size="9.5" fill="#b14a4a" text-anchor="middle">换设备计算 = 先把数据复制一份过去</text>
+
+      {/* ============ 下：统一内存 ============ */}
+      <text x="30" y="178" font-size="11" font-weight="bold" fill="#006377">统一内存（Apple Silicon）</text>
+      <rect x="70" y="188" width="120" height="36" rx="8" fill="#d9eef3" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="130" y="211" font-size="10.5" font-weight="bold" fill="#006377" text-anchor="middle">CPU</text>
+      <rect x="450" y="188" width="120" height="36" rx="8" fill="#d9eef3" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="510" y="211" font-size="10.5" font-weight="bold" fill="#006377" text-anchor="middle">GPU（Metal）</text>
+
+      {/* 两个设备指向同一个池 */}
+      <line x1="140" y1="224" x2="210" y2="258" stroke="#0085a1" stroke-width="1.4" marker-end="url(#mlxu2-ar)"></line>
+      <line x1="500" y1="224" x2="430" y2="258" stroke="#0085a1" stroke-width="1.4" marker-end="url(#mlxu2-ar)"></line>
+      <text x="118" y="246" font-size="8.5" fill="#0a7a50" text-anchor="middle">stream=mx.cpu</text>
+      <text x="524" y="246" font-size="8.5" fill="#0a7a50" text-anchor="middle">stream=mx.gpu</text>
+
+      <rect x="120" y="258" width="400" height="52" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"></rect>
+      <text x="320" y="280" font-size="11" font-weight="bold" fill="#006377" text-anchor="middle">统一内存池：同一份数据，不复制</text>
+      <text x="320" y="298" font-size="9.5" fill="#0c5f74" text-anchor="middle">建数组不用指定位置，算子运行时才选设备；有依赖时调度器自动排序</text>
+
+      {/* ============ 底部：内存层级窄条 ============ */}
+      <line x1="24" y1="326" x2="616" y2="326" stroke="#e2e8f0"></line>
+      <text x="30" y="344" font-size="9.5" font-weight="bold" fill="#475569">内存层级仍然存在：</text>
+      <rect x="130" y="332" width="148" height="26" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="204" y="349" font-size="9" fill="#b97a1f" text-anchor="middle">寄存器 / 片上缓存（快、私有）</text>
+      <line x1="282" y1="345" x2="298" y2="345" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#mlxu2-ar)"></line>
+      <rect x="302" y="332" width="148" height="26" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="376" y="349" font-size="9" fill="#006377" text-anchor="middle">统一内存（共享池）</text>
+      <line x1="454" y1="345" x2="470" y2="345" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#mlxu2-ar)"></line>
+      <rect x="474" y="332" width="118" height="26" rx="6" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="533" y="349" font-size="9" fill="#475569" text-anchor="middle">磁盘（慢、大）</text>
+    </g>
+  </svg>
+</figure>

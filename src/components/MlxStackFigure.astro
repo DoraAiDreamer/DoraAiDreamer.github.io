@@ -1,0 +1,63 @@
+---
+// 图1：两条技术栈对照——CUDA/Linux 世界 vs Apple Silicon/Mac 宿主机世界
+// 落点：Mac 的 Metal GPU 负载进不了 Linux 容器，本地服务化以宿主机进程运行
+---
+
+<figure>
+  <svg viewBox="0 0 640 372" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="mlxs1-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="24" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">为什么 Mac 需要另一套栈：两个世界的分层对照</text>
+
+      {/* ============ 左列：CUDA / Linux 世界 ============ */}
+      <rect x="24" y="44" width="280" height="252" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <text x="164" y="68" font-size="12.5" font-weight="bold" fill="#475569" text-anchor="middle">CUDA / Linux 世界（vLLM 教程的默认环境）</text>
+
+      <rect x="44" y="82" width="240" height="32" rx="7" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="164" y="102" font-size="10.5" fill="#334155" text-anchor="middle">服务层：vLLM · SGLang-Omni · diffusers</text>
+
+      <rect x="44" y="122" width="240" height="32" rx="7" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="164" y="142" font-size="10.5" fill="#334155" text-anchor="middle">GPU 运行时：CUDA</text>
+
+      <rect x="44" y="162" width="240" height="32" rx="7" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="164" y="182" font-size="10.5" fill="#334155" text-anchor="middle">硬件：NVIDIA GPU + 独立显存 VRAM</text>
+
+      <rect x="44" y="202" width="240" height="32" rx="7" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="164" y="222" font-size="10.5" fill="#334155" text-anchor="middle">系统内存 ⇄ PCIe ⇄ 显存，数据要搬运</text>
+
+      {/* 此路不通注 */}
+      <rect x="44" y="246" width="240" height="38" rx="8" fill="#fbe3e3" stroke="#e67e7e" stroke-width="1.4"></rect>
+      <text x="164" y="262" font-size="9.5" font-weight="bold" fill="#b14a4a" text-anchor="middle">Mac 的 Linux 虚拟机里：没有 Metal</text>
+      <text x="164" y="276" font-size="9.5" fill="#b14a4a" text-anchor="middle">也没有 Apple GPU 透传，此路不通</text>
+
+      {/* ============ 右列：Mac 宿主机世界 ============ */}
+      <rect x="336" y="44" width="280" height="252" rx="12" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"></rect>
+      <text x="476" y="68" font-size="12.5" font-weight="bold" fill="#006377" text-anchor="middle">Apple Silicon / Mac 宿主机（本文路线）</text>
+
+      <rect x="356" y="82" width="240" height="32" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="476" y="102" font-size="10.5" fill="#006377" text-anchor="middle">HTTP 服务：FastAPI + uvicorn（本文）</text>
+
+      <rect x="356" y="122" width="240" height="32" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="476" y="142" font-size="10.5" fill="#006377" text-anchor="middle">模型库：mlx-lm · mlx-audio</text>
+
+      <rect x="356" y="162" width="240" height="32" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="476" y="182" font-size="10.5" fill="#006377" text-anchor="middle">数组框架：MLX（NumPy 同级位置）</text>
+
+      <rect x="356" y="202" width="240" height="32" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="476" y="222" font-size="10.5" fill="#006377" text-anchor="middle">GPU 接口：Metal（苹果专有，无 Linux 版）</text>
+
+      <rect x="356" y="246" width="240" height="38" rx="8" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="476" y="262" font-size="9.5" font-weight="bold" fill="#006377" text-anchor="middle">统一内存：CPU 与 GPU 共用一个池</text>
+      <text x="476" y="276" font-size="9.5" fill="#006377" text-anchor="middle">同一份数据不复制，进程直接跑在宿主机</text>
+
+      {/* 底部快照注释 */}
+      <line x1="24" y1="312" x2="616" y2="312" stroke="#e2e8f0"></line>
+      <text x="320" y="332" font-size="9.5" fill="#64748b" text-anchor="middle">补充：MLX 自 2025-07 起也提供 Linux 的 CUDA / CPU 轮子，但那是给 NVIDIA Linux 机器用的，</text>
+      <text x="320" y="348" font-size="9.5" fill="#64748b" text-anchor="middle">在 Mac 的 Linux 容器里既没有 NVIDIA GPU 也调不到 Metal，不改变本图结论（2026-11 快照）</text>
+    </g>
+  </svg>
+</figure>

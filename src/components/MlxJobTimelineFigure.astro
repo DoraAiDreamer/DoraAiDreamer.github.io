@@ -1,0 +1,80 @@
+---
+// 图5：双请求任务泳道——异步任务状态机 + 推理单锁
+// 关键语义（与 server.py:100→107 对齐）：先置 running 再抢锁，
+// 请求 B 锁外等待期间 API 查到的状态已是 running，不是 queued
+---
+
+<figure>
+  <svg viewBox="0 0 640 384" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="mlxj5-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="22" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">两个请求的一生：锁把并发变成排队（但排队状态不单独暴露）</text>
+
+      {/* 泳道背景与标签 */}
+      <rect x="96" y="38" width="520" height="56" rx="8" fill="#f8fafc" stroke="#e2e8f0"></rect>
+      <rect x="96" y="100" height="70" rx="8" fill="#f8fafc" stroke="#e2e8f0"></rect>
+      <rect x="96" y="176" height="56" rx="8" fill="#f8fafc" stroke="#e2e8f0"></rect>
+      <rect x="96" y="238" height="56" rx="8" fill="#f8fafc" stroke="#e2e8f0"></rect>
+      <text x="20" y="70" font-size="10.5" font-weight="bold" fill="#475569">客户端</text>
+      <text x="20" y="130" font-size="10.5" font-weight="bold" fill="#475569">FastAPI</text>
+      <text x="20" y="146" font-size="10.5" font-weight="bold" fill="#475569">任务层</text>
+      <text x="20" y="202" font-size="10.5" font-weight="bold" fill="#475569">推理锁</text>
+      <text x="20" y="218" font-size="10.5" font-weight="bold" fill="#475569">（闸门）</text>
+      <text x="20" y="266" font-size="10.5" font-weight="bold" fill="#475569">模型</text>
+      <text x="20" y="282" font-size="10.5" font-weight="bold" fill="#475569">/Metal</text>
+
+      {/* 时间轴竖虚线 */}
+      {[150, 258, 430, 590].map((x) => (
+        <line x1={x} y1="38" x2={x} y2="294" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,4"></line>
+      ))}
+
+      {/* 客户端泳道：POST / 轮询 / 下载 */}
+      <text x="110" y="58" font-size="9" font-weight="bold" fill="#334155" text-anchor="middle">POST A</text>
+      <line x1="110" y1="64" x2="110" y2="110" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#mlxj5-ar)"></line>
+      <text x="258" y="58" font-size="9" font-weight="bold" fill="#334155" text-anchor="middle">POST B</text>
+      <line x1="258" y1="64" x2="258" y2="138" stroke="#94a3b8" stroke-width="1.3" marker-end="url(#mlxj5-ar)"></line>
+      {[200, 330, 470].map((x) => (
+        <g>
+          <text x={x} y="56" font-size="8" fill="#94a3b8" text-anchor="middle">轮询</text>
+          <line x1={x} y1="60" x2={x} y2="106" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="2,3" marker-end="url(#mlxj5-ar)"></line>
+        </g>
+      ))}
+      <text x="448" y="84" font-size="8.5" fill="#0a7a50" text-anchor="middle">下载 A.wav</text>
+      <text x="600" y="84" font-size="8.5" fill="#0a7a50" text-anchor="middle">下载 B.wav</text>
+
+      {/* FastAPI 任务层：两个 job 都是立即 running */}
+      <rect x="118" y="108" width="300" height="24" rx="6" fill="#d9eef3" stroke="#0085a1" stroke-width="1.3"></rect>
+      <text x="268" y="124" font-size="9" fill="#006377" text-anchor="middle">任务 A：202 + job_id，状态立即置 running</text>
+      <rect x="266" y="138" width="338" height="24" rx="6" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.3"></rect>
+      <text x="435" y="154" font-size="9" fill="#b97a1f" text-anchor="middle">任务 B：202 + job_id，状态也立即置 running（此时还在锁外等）</text>
+
+      {/* 推理锁泳道：闸门 + A 持锁 / B 等待再持锁 */}
+      <rect x="146" y="184" width="8" height="40" rx="2" fill="#64748b"></rect>
+      <text x="126" y="180" font-size="8.5" fill="#64748b" text-anchor="middle">_infer_lock</text>
+      <rect x="154" y="188" width="276" height="16" rx="4" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="292" y="200" font-size="8.5" fill="#006377" text-anchor="middle">A 持锁</text>
+      <rect x="266" y="208" width="164" height="14" rx="4" fill="#fffaf2" stroke="#e6a23c" stroke-width="1.2" stroke-dasharray="4,3"></rect>
+      <text x="348" y="219" font-size="8" fill="#b97a1f" text-anchor="middle">B 锁外排队等待</text>
+      <rect x="430" y="208" width="160" height="14" rx="4" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="510" y="219" font-size="8" fill="#b97a1f" text-anchor="middle">B 持锁</text>
+
+      {/* 模型泳道：两块生成严格不重叠 */}
+      <rect x="154" y="248" width="276" height="30" rx="6" fill="#d9eef3" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="292" y="267" font-size="9" fill="#006377" text-anchor="middle">A 生成：Metal eval，占统一内存带宽（约 81 秒/20 秒音频）</text>
+      <rect x="430" y="248" width="160" height="30" rx="6" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.4"></rect>
+      <text x="510" y="267" font-size="9" fill="#b97a1f" text-anchor="middle">B 生成</text>
+      <text x="430" y="290" font-size="8" fill="#0a7a50" text-anchor="middle">▲ 首尾相接、绝不重叠：这就是串行化</text>
+
+      {/* 底部三条注释 */}
+      <line x1="24" y1="306" x2="616" y2="306" stroke="#e2e8f0"></line>
+      <text x="30" y="324" font-size="9" fill="#334155">① 代码先置 running 再抢锁（server.py 第 100→107 行），所以 B 等待时客户端查到的是 running，而非 queued——图上状态与代码严格对齐</text>
+      <text x="30" y="342" font-size="9" fill="#334155">② 为什么要锁：单 GPU/单内存总线争抢 · MLX stream 线程局部（跨线程报错）· 全局随机数状态；Metal eval 期间释放 GIL，必须显式加锁</text>
+      <text x="30" y="360" font-size="9" fill="#334155">③ 轮询是客户端反复查询而非服务端推送；任务态只存内存，重启后 job_id 全部 404，但 outputs/ 里的 WAV 文件仍然保留</text>
+      <text x="30" y="376" font-size="8.5" fill="#94a3b8">时间轴为示意，非等比例；A/B 实际生成时长随请求帧数近似线性增长</text>
+    </g>
+  </svg>
+</figure>
