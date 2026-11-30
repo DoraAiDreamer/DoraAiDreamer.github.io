@@ -366,13 +366,15 @@ msmodelslim quant --model_path ./Qwen2-7B --save_path ./qwen2-7b-w8a8 \
 
 M 系列芯片没有 INT8/FP8 专用张量核，量化的主要收益是**省统一内存容量与带宽**（间接提升解码速度），而不是 matmul 峰值翻倍；好处是内存就是显存，大模型只要装得进统一内存就能跑。
 
-- **MLX / mlx-lm（Apple 官方，2026-10 约 0.32）**：基于 Metal 与共享内存的数组框架和模型库，量化默认是 **4 bit、每 63 个权重一组（group_size=64）的 affine 分组量化**，也支持 MXFP4/NVFP4/MXF P8 等新模式；HuggingFace 的 `mlx-community` 有大量现成 4bit 模型：
+- **MLX / mlx-lm（Apple 官方，2026-10 约 0.32）**：基于 Metal 与共享内存的数组框架和模型库，量化默认是 **4 bit、每 63 个权重一组（group_size=64）的 affine 分组量化**，也支持 MXFP4/NVFP4/MXFP8 等新模式；HuggingFace 的 `mlx-community` 有大量现成 4bit 模型：
 
 ```bash
 pip install mlx-lm
 mlx_lm.convert --model mlx-community/Mistral-7B-Instruct-v0.3 -q --mlx-path mistral-4bit
 mlx_lm.generate --model ./mistral-4bit --prompt "你好"
 ```
+
+想把 MLX 模型做成长期运行的 HTTP 服务（统一内存原理、三种服务化形态、鉴权与常驻），见实战文[《MLX 模型服务化：在 Mac 上把 MiniMax Music 3 变成 HTTP 服务》](/blog/mlx模型服务化-minimax-music3本地部署实战/)。
 
 - **llama.cpp / Ollama / LM Studio**：Metal 是一等公民后端，吃 **GGUF**（Q4_K_M/Q5_K_M 等 k-quants）。7B 的 Q4 约 4–5GB，任何 M 系列都能跑；70B 的 Q4 约 40GB 以上，要 64GB 内存机型。解码受内存带宽约束（M5 Max 约 614GB/s、M5 Ultra 约 1.2TB/s，统一内存最高 512GB，2026-10 现售规格）。
 - **coremltools + ANE（端侧 App 部署）**：把 PyTorch/TF 模型转成 Core ML 格式后，运行时可调度到 CPU/GPU/**Neural Engine（ANE）**；LLM 量化主路径是 **palettization**（LUT 调色板聚类，1/2/3/4/6/8 bit，iOS16/macOS13 起），面向 iOS/macOS App 集成。注意 **ANE 不能跑 GGUF**——llama.cpp 走 GPU+Metal，要上神经引擎必须转 Core ML 格式；MLX/llama.cpp 面向本地研究与推理，coremltools 面向产品端侧，三者定位不同。
