@@ -1,0 +1,50 @@
+---
+// 图5：Karpo Decision 31B 的一次前向多问题——shared block 只算一次，branch 互不串读
+---
+
+<figure>
+  <svg viewBox="0 0 640 312" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="karpo-br-arw" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"/></marker></defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">一次前向回答多个问题：共享块算一次，分支互不串读</text>
+
+      {/* 共享块 */}
+      <rect x="110" y="44" width="420" height="66" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"/>
+      <text x="320" y="69" font-size="12" font-weight="bold" fill="#0c5f74" text-anchor="middle">共享块 shared block：系统指令 + 全部问题列表 + state</text>
+      <text x="320" y="90" font-size="10.5" fill="#334155" text-anchor="middle">state 常超 10k token，整段只编码一次，KV 供所有分支复用</text>
+
+      {/* 三条分流箭头 */}
+      <line x1="122" y1="110" x2="122" y2="147" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#karpo-br-arw)"/>
+      <line x1="320" y1="110" x2="320" y2="147" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#karpo-br-arw)"/>
+      <line x1="518" y1="110" x2="518" y2="147" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#karpo-br-arw)"/>
+
+      {/* 三个分支 */}
+      <rect x="36" y="150" width="172" height="96" rx="10" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"/>
+      <text x="122" y="175" font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">问题 1（branch 1）</text>
+      <text x="122" y="197" font-size="10.5" fill="#334155" text-anchor="middle">问题 + 选项 (A)(B)(C)</text>
+      <text x="122" y="217" font-size="10.5" fill="#334155" text-anchor="middle">读出标记处给 255 个</text>
+      <text x="122" y="234" font-size="10.5" fill="#334155" text-anchor="middle">option code 打分</text>
+
+      <rect x="234" y="150" width="172" height="96" rx="10" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"/>
+      <text x="320" y="175" font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">问题 2（branch 2）</text>
+      <text x="320" y="197" font-size="10.5" fill="#334155" text-anchor="middle">问题 + 选项 (A)(B)(C)</text>
+      <text x="320" y="217" font-size="10.5" fill="#334155" text-anchor="middle">位置编码从共享块</text>
+      <text x="320" y="234" font-size="10.5" fill="#334155" text-anchor="middle">末尾重新计数</text>
+
+      <rect x="432" y="150" width="172" height="96" rx="10" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"/>
+      <text x="518" y="175" font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">问题 N（branch N）</text>
+      <text x="518" y="197" font-size="10.5" fill="#334155" text-anchor="middle">问题 + 选项 (A)(B)(C)</text>
+      <text x="518" y="217" font-size="10.5" fill="#334155" text-anchor="middle">各自 softmax 只在</text>
+      <text x="518" y="234" font-size="10.5" fill="#334155" text-anchor="middle">本题选项内归一化</text>
+
+      {/* 分支互不可见标记 */}
+      <circle cx="221" cy="198" r="9.5" fill="#fbe3e3" stroke="#e67e7e" stroke-width="1.3"/>
+      <text x="221" y="202" font-size="12" font-weight="bold" fill="#b14a4a" text-anchor="middle">×</text>
+      <circle cx="419" cy="198" r="9.5" fill="#fbe3e3" stroke="#e67e7e" stroke-width="1.3"/>
+      <text x="419" y="202" font-size="12" font-weight="bold" fill="#b14a4a" text-anchor="middle">×</text>
+      <text x="320" y="270" font-size="10.5" fill="#b14a4a" text-anchor="middle">分支之间互不可见：任何问题都看不到其他问题的选项</text>
+
+      <text x="320" y="294" font-size="10" fill="#64748b" text-anchor="middle">10 个全局层在可见范围内双向注意力，50 个滑窗层（窗口 1024 token）保持因果（Karpo 官方博客，2026-11 快照）</text>
+    </g>
+  </svg>
+</figure>
