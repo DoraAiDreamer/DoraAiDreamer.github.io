@@ -1,0 +1,126 @@
+---
+// Pre-Norm 残差流：归一化只在分支入口，主通路从首层直通 Final Norm，出口前无人归一化
+// 左半：两个 Block 串联（垂直），标出 Norm 的位置（分支）与主通路（不经 Norm）
+// 右半：出口处补 Final Norm，最后位置向量经 LM Head 读出 logits
+---
+<figure>
+  <svg viewBox="0 0 760 470" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="fn-ar" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+      <marker id="fn-armain" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0e87a6"></path>
+      </marker>
+      <filter id="fn-shadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0b2a3a" flood-opacity="0.08"></feDropShadow>
+      </filter>
+    </defs>
+
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" text-anchor="middle">
+      <!-- 顶部小标题 -->
+      <text x="380" y="24" font-size="14" font-weight="bold" fill="#0c5f74">Pre-Norm 结构：归一化管分支，主通路出口前无人归一化</text>
+
+      <!-- ============ 左半：Block 链（主通路垂直） ============ -->
+      <!-- 主通路贯穿底到顶 -->
+      <line x1="120" y1="52" x2="120" y2="404" stroke="#0e87a6" stroke-width="3.2"></line>
+      <text x="56" y="226" font-size="11" fill="#0e87a6" text-anchor="middle" transform="rotate(-90 56 226)">残差主通路（逐层累加，不经过 Norm）</text>
+
+      <!-- 起点标注 -->
+      <text x="120" y="44" font-size="11" fill="#64748b">embedding 输出</text>
+      <circle cx="120" cy="54" r="4" fill="#0e87a6"></circle>
+
+      <!-- Block 1 外框 -->
+      <rect x="90" y="66" width="230" height="150" rx="14" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3,4"></rect>
+      <text x="205" y="82" font-size="12" font-weight="bold" fill="#64748b">Block 1</text>
+
+      <!-- 分支1：Norm → Attention → 回加 -->
+      <path d="M120,108 H188" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3"></path>
+      <rect x="188" y="94" width="66" height="28" rx="7" fill="#e8f3f6" stroke="#0e87a6" stroke-width="1.4" filter="url(#fn-shadow)"></rect>
+      <text x="221" y="113" font-size="11.5" font-weight="bold" fill="#0c5f74">Norm</text>
+      <line x1="254" y1="108" x2="272" y2="108" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#fn-ar)"></line>
+      <rect x="272" y="92" width="44" height="32" rx="9" fill="#eef2ff" stroke="#7c9cf0" stroke-width="1.4" filter="url(#fn-shadow)"></rect>
+      <text x="294" y="112" font-size="10" font-weight="bold" fill="#4255c4">Attn</text>
+      <path d="M316,108 H330 V132 H120" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#fn-ar)"></path>
+      <circle cx="120" cy="132" r="10" fill="#fff" stroke="#0e87a6" stroke-width="2"></circle>
+      <text x="120" y="136" font-size="13" font-weight="bold" fill="#0e87a6">+</text>
+
+      <!-- 分支2：Norm → FFN → 回加 -->
+      <path d="M120,164 H188" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3"></path>
+      <rect x="188" y="150" width="66" height="28" rx="7" fill="#e8f3f6" stroke="#0e87a6" stroke-width="1.4" filter="url(#fn-shadow)"></rect>
+      <text x="221" y="169" font-size="11.5" font-weight="bold" fill="#0c5f74">Norm</text>
+      <line x1="254" y1="164" x2="272" y2="164" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#fn-ar)"></line>
+      <rect x="272" y="148" width="44" height="32" rx="9" fill="#e6faf5" stroke="#3ec6a0" stroke-width="1.4" filter="url(#fn-shadow)"></rect>
+      <text x="294" y="168" font-size="10" font-weight="bold" fill="#159070">FFN</text>
+      <path d="M316,164 H330 V188 H120" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#fn-ar)"></path>
+      <circle cx="120" cy="188" r="10" fill="#fff" stroke="#0e87a6" stroke-width="2"></circle>
+      <text x="120" y="192" font-size="13" font-weight="bold" fill="#0e87a6">+</text>
+
+      <!-- 省略号 -->
+      <text x="120" y="232" font-size="17" fill="#94a3b8">⋮</text>
+      <text x="150" y="234" font-size="10.5" fill="#94a3b8" text-anchor="start">堆叠 L 层</text>
+
+      <!-- Block L 外框 -->
+      <rect x="90" y="248" width="230" height="72" rx="14" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3,4"></rect>
+      <text x="205" y="264" font-size="12" font-weight="bold" fill="#64748b">Block L</text>
+      <path d="M120,290 H188" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3"></path>
+      <rect x="188" y="276" width="66" height="28" rx="7" fill="#e8f3f6" stroke="#0e87a6" stroke-width="1.4"></rect>
+      <text x="221" y="295" font-size="11.5" font-weight="bold" fill="#0c5f74">Norm</text>
+      <line x1="254" y1="290" x2="272" y2="290" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#fn-ar)"></line>
+      <rect x="272" y="274" width="44" height="32" rx="9" fill="#eef2ff" stroke="#7c9cf0" stroke-width="1.4"></rect>
+      <text x="294" y="294" font-size="10" font-weight="bold" fill="#4255c4">子层</text>
+      <path d="M316,290 H330 V314 H120" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#fn-ar)"></path>
+      <circle cx="120" cy="314" r="10" fill="#fff" stroke="#0e87a6" stroke-width="2"></circle>
+      <text x="120" y="318" font-size="13" font-weight="bold" fill="#0e87a6">+</text>
+
+      <!-- Final Norm（主通路出口，底部） -->
+      <line x1="120" y1="380" x2="120" y2="404" stroke="#0e87a6" stroke-width="3.2"></line>
+      <rect x="52" y="404" width="136" height="34" rx="8" fill="#d9eef3" stroke="#0e87a6" stroke-width="2" filter="url(#fn-shadow)"></rect>
+      <text x="120" y="426" font-size="13" font-weight="bold" fill="#006377">Final Norm</text>
+      <text x="150" y="398" font-size="10.5" fill="#b97a1f" text-anchor="start">主通路上唯一的归一化</text>
+
+      <!-- ============ 中间分隔虚线 ============ -->
+      <line x1="368" y1="52" x2="368" y2="448" stroke="#e2e8f0" stroke-width="1.4" stroke-dasharray="4,5"></line>
+
+      <!-- ============ 右半：head 读出（独立区） ============ -->
+      <text x="560" y="120" font-size="13" font-weight="bold" fill="#0c5f74">取最后位置 → LM Head 读出</text>
+
+      <!-- 最后位置向量 -->
+      <rect x="410" y="140" width="72" height="96" rx="8" fill="#f2f8fa" stroke="#0e87a6" stroke-width="1.6" filter="url(#fn-shadow)"></rect>
+      <text x="446" y="162" font-size="11.5" font-weight="bold" fill="#0c5f74">最后位置</text>
+      <text x="446" y="182" font-size="11" fill="#475569">隐向量 [d]</text>
+      <text x="446" y="206" font-size="10" fill="#94a3b8">（Final Norm 后）</text>
+
+      <line x1="482" y1="188" x2="512" y2="188" stroke="#0e87a6" stroke-width="2.2" marker-end="url(#fn-armain)"></line>
+
+      <!-- head 矩阵 -->
+      <rect x="514" y="146" width="86" height="84" rx="8" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.6" filter="url(#fn-shadow)"></rect>
+      <text x="557" y="170" font-size="12" font-weight="bold" fill="#b97a1f">LM Head</text>
+      <text x="557" y="190" font-size="10.5" fill="#b97a1f">[d, V]</text>
+      <text x="557" y="208" font-size="10.5" fill="#b97a1f">点积读出</text>
+
+      <line x1="600" y1="188" x2="628" y2="188" stroke="#0e87a6" stroke-width="2.2" marker-end="url(#fn-armain)"></line>
+
+      <!-- logits 条 -->
+      <rect x="630" y="128" width="70" height="120" rx="8" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.6" filter="url(#fn-shadow)"></rect>
+      <text x="665" y="148" font-size="11.5" font-weight="bold" fill="#0a7a50">logits</text>
+      <text x="665" y="166" font-size="10.5" fill="#0a7a50">[V]</text>
+      <rect x="642" y="178" width="46" height="8" rx="3" fill="#0f9d68" opacity="0.85"></rect>
+      <rect x="642" y="190" width="30" height="8" rx="3" fill="#0f9d68" opacity="0.55"></rect>
+      <rect x="642" y="202" width="40" height="8" rx="3" fill="#0f9d68" opacity="0.7"></rect>
+      <rect x="642" y="214" width="20" height="8" rx="3" fill="#0f9d68" opacity="0.4"></rect>
+      <rect x="642" y="226" width="34" height="8" rx="3" fill="#0f9d68" opacity="0.6"></rect>
+      <text x="665" y="244" font-size="9.5" fill="#94a3b8">未归一化分数</text>
+
+      <!-- 右半底部说明 -->
+      <rect x="410" y="266" width="290" height="86" rx="10" fill="#f4f6f8" stroke="#d8e6ee" stroke-width="1.3"></rect>
+      <text x="555" y="288" font-size="11" fill="#475569">每生成一个 token 都要把 [d, V] 整张词表矩阵</text>
+      <text x="555" y="306" font-size="11" fill="#475569">从头读一遍——LLaMA-3-8B BF16：4096 × 128256 × 2B</text>
+      <text x="555" y="324" font-size="11" fill="#475569">≈ 1.05 GB / token，约占全部权重搬运的 6.5%</text>
+      <text x="555" y="342" font-size="10.5" fill="#b97a1f">是 decode 每步最大的单一权重矩阵</text>
+
+      <!-- 底部 take-away -->
+      <text x="380" y="458" font-size="11.5" fill="#334155">虚线 = 子层分支（经 Norm）；实线蓝 = 残差主通路（不经 Norm）。Final Norm 补在主通路出口</text>
+    </g>
+  </svg>
+</figure>

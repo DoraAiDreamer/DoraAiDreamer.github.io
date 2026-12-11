@@ -1,0 +1,132 @@
+---
+// [n, V] logits 矩阵读出对比：
+// 左：训练态——一次前向产出 n 行 logits，每行各有 next-token 监督
+// 右：推理态——每次自回归只读最后一行 logits[:, -1, :]
+---
+<figure>
+  <svg viewBox="0 0 820 460" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="lm-ar" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+      <marker id="lm-arok" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0f9d68"></path>
+      </marker>
+      <marker id="lm-argrey" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#cbd5e1"></path>
+      </marker>
+      <filter id="lm-shadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0b2a3a" flood-opacity="0.08"></feDropShadow>
+      </filter>
+    </defs>
+
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" text-anchor="middle" transform="translate(50 0)">
+      <!-- 顶部标题 -->
+      <text x="330" y="26" font-size="14" font-weight="bold" fill="#0c5f74">同一个 [n, V] logits 矩阵，训练与推理读法不同</text>
+
+      <!-- ============ 左：训练态 ============ -->
+      <text x="160" y="56" font-size="13" font-weight="bold" fill="#0e87a6">训练：一次前向，n 行各有监督</text>
+
+      <!-- 输入序列行头：我 / 爱 / 猫 -->
+      <g font-size="12" fill="#5b8a96" font-weight="700" text-anchor="end">
+        <text x="92" y="104">位置 1「我」</text>
+        <text x="92" y="138">位置 2「我爱」</text>
+        <text x="92" y="172">位置 3「我爱猫」</text>
+      </g>
+
+      <!-- logits 矩阵 3×5 网格（示意 V 列取 5） -->
+      {Array.from({ length: 3 }).map((_, r) =>
+        Array.from({ length: 5 }).map((_, c) => {
+          const shades = ['#bde3f0', '#f6d9a8', '#c9e7c2', '#eec9d6', '#d7e3f0'];
+          return (
+            <rect x={104 + c * 34} y={90 + r * 34} width="30" height="28" rx="4"
+                  fill={shades[c]} stroke="#ffffff" stroke-width="1.5"></rect>
+          );
+        })
+      )}
+      <!-- 列头 token -->
+      <g font-size="10.5" fill="#94a3b8" font-weight="700">
+        <text x="119" y="84">…爱</text>
+        <text x="153" y="84">…猫</text>
+        <text x="187" y="84">…鱼</text>
+        <text x="221" y="84">…的</text>
+        <text x="255" y="84">…</text>
+      </g>
+      <text x="189" y="204" font-size="10.5" fill="#94a3b8">logits 矩阵 [n, V]</text>
+
+      <!-- 每行一个监督箭头（指向下一真实 token） -->
+      <g>
+        <line x1="274" y1="104" x2="300" y2="104" stroke="#0f9d68" stroke-width="1.8" marker-end="url(#lm-arok)"></line>
+        <line x1="274" y1="138" x2="300" y2="138" stroke="#0f9d68" stroke-width="1.8" marker-end="url(#lm-arok)"></line>
+        <line x1="274" y1="172" x2="300" y2="172" stroke="#0f9d68" stroke-width="1.8" marker-end="url(#lm-arok)"></line>
+      </g>
+      <!-- 监督目标列 -->
+      <g font-size="11.5" font-weight="bold" fill="#0a7a50" text-anchor="start">
+        <text x="306" y="108">→ 监督：爱</text>
+        <text x="306" y="142">→ 监督：猫</text>
+        <text x="306" y="171">→ 监督：真实下文</text>
+      </g>
+
+      <!-- 说明 -->
+      <rect x="96" y="222" width="290" height="74" rx="10" fill="#f4f6f8" stroke="#d8e6ee" stroke-width="1.3"></rect>
+      <text x="241" y="244" font-size="11.5" font-weight="bold" fill="#0c5f74">一次前向 = n 份监督</text>
+      <text x="241" y="262" font-size="10.8" fill="#475569">位置 i 的 logits 对齐位置 i+1 的真实 token（错位）</text>
+      <text x="241" y="280" font-size="10.8" fill="#475569">causal mask 保证各位置可并行、互不依赖</text>
+      <text x="241" y="298" font-size="10.8" fill="#475569">这是训练并行性与稠密监督的来源</text>
+
+      <!-- ============ 中间分隔 ============ -->
+      <line x1="404" y1="80" x2="404" y2="320" stroke="#e2e8f0" stroke-width="1.4" stroke-dasharray="4,5"></line>
+
+      <!-- ============ 右：推理态 ============ -->
+      <text x="530" y="56" font-size="13" font-weight="bold" fill="#e6a23c">推理：每步只读最后一行</text>
+
+      <!-- 行头 -->
+      <g font-size="12" fill="#94a3b8" font-weight="700" text-anchor="end">
+        <text x="440" y="104">位置 1</text>
+        <text x="440" y="138">位置 2</text>
+        <text x="440" y="162" fill="#b97a1f" font-weight="bold">位置 n（最后）</text>
+      </g>
+
+      <!-- 矩阵：前两行打灰，最后一行高亮 -->
+      {Array.from({ length: 2 }).map((_, r) =>
+        Array.from({ length: 5 }).map((_, c) => (
+          <rect x={452 + c * 34} y={90 + r * 34} width="30" height="28" rx="4"
+                fill="#eef2f5" stroke="#ffffff" stroke-width="1.5" opacity="0.6"></rect>
+        ))
+      )}
+      {Array.from({ length: 5 }).map((_, c) => {
+        const shades = ['#bde3f0', '#f6d9a8', '#c9e7c2', '#eec9d6', '#d7e3f0'];
+        return (
+          <rect x={452 + c * 34} y={158} width="30" height="28" rx="4"
+                fill={shades[c]} stroke="#e6a23c" stroke-width="2"></rect>
+        );
+      })}
+      <!-- 高亮最后一行框 -->
+      <rect x="450" y="156" width="174" height="32" rx="6" fill="none" stroke="#e6a23c" stroke-width="2" stroke-dasharray="5,4"></rect>
+      <g font-size="10.5" fill="#94a3b8" font-weight="700">
+        <text x="467" y="84">…</text>
+        <text x="501" y="84">…</text>
+        <text x="535" y="84">…</text>
+        <text x="569" y="84">…</text>
+        <text x="603" y="84">…</text>
+      </g>
+      <text x="537" y="204" font-size="10.5" fill="#94a3b8">前几行算过即弃，不读出</text>
+
+      <!-- 只读最后一行箭头 -->
+      <line x1="628" y1="172" x2="650" y2="172" stroke="#e6a23c" stroke-width="2" marker-end="url(#lm-ar)"></line>
+      <text x="624" y="188" font-size="10.5" fill="#b97a1f" text-anchor="end">logits[:, -1, :]</text>
+
+      <!-- 说明 -->
+      <rect x="440" y="222" width="206" height="74" rx="10" fill="#fdf0e0" stroke="#f0d9a8" stroke-width="1.3"></rect>
+      <text x="543" y="244" font-size="11.5" font-weight="bold" fill="#b97a1f">每步只取最后位置</text>
+      <text x="543" y="262" font-size="10.8" fill="#475569">只有它看过完整序列</text>
+      <text x="543" y="280" font-size="10.8" fill="#475569">历史位置的 logits 算过即弃</text>
+      <text x="543" y="298" font-size="10.8" fill="#475569">配合 KV Cache 只算新 token</text>
+
+      <!-- 底部 take-away -->
+      <text x="330" y="348" font-size="12" font-weight="bold" fill="#0c5f74">训练一次前向收 n 份监督；推理每步只读最后一行</text>
+      <text x="330" y="368" font-size="11" fill="#5b7a86">生产引擎（vLLM）从 prefill 起就只对每个请求的采样位置算 head，[n, d]×[d, V] 全位置形状是训练专属</text>
+      <text x="330" y="386" font-size="11" fill="#5b7a86">例外：spec decode 算多个位置、prompt_logprobs 全位置读出、chunked prefill 部分请求先采样后丢弃（见正文折叠）</text>
+    </g>
+  </svg>
+</figure>
