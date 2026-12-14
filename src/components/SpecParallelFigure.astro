@@ -1,0 +1,72 @@
+---
+// 图：三种草稿起草体制——串行 k 步 / 树状仍 k 步 / 并行块 1 步（草稿单泳道，只讲起草步数，不讲验证）
+---
+
+<figure>
+  <svg viewBox="0 0 640 258" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="spp-arw" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"/>
+      </marker>
+      <marker id="spp-bi" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto-start-reverse">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#64748b"/>
+      </marker>
+      <marker id="spp-ok" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0f9d68"/>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">草稿自己要走几步：串行、树状与并行块</text>
+
+      {/* 分隔虚线 */}
+      <line x1="208" y1="48" x2="208" y2="236" stroke="#e2e8f0"/>
+      <line x1="430" y1="48" x2="430" y2="236" stroke="#e2e8f0"/>
+
+      {/* 左栏：串行起草 */}
+      <text x="105" y="62" font-size="12.5" font-weight="bold" fill="#334155" text-anchor="middle">串行起草（链式）</text>
+      {[0, 1, 2].map((i) => (
+        <g>
+          <rect x={73} y={78 + i * 38} width="64" height="28" rx="7" fill="#fdf0e0" stroke="#e6a23c"/>
+          <text x={105} y={96 + i * 38} font-size="10.5" fill="#b97a1f" text-anchor="middle">{i === 2 ? "d3 … dk" : `d${i + 1}`}</text>
+          {i < 2 && <line x1="105" y1={108 + i * 38} x2="105" y2={114 + i * 38} stroke="#94a3b8" marker-end="url(#spp-arw)"/>}
+        </g>
+      ))}
+      <text x="105" y="206" font-size="10.5" fill="#64748b" text-anchor="middle">k 次串行草稿前向</text>
+      <text x="105" y="224" font-size="10.5" fill="#64748b" text-anchor="middle">草稿税 k·c 压在关键路径上</text>
+
+      {/* 中栏：树状起草（小分叉 + 自洽文字，不重画整棵树） */}
+      <text x="319" y="62" font-size="12.5" font-weight="bold" fill="#334155" text-anchor="middle">树状起草</text>
+      <rect x="296" y="80" width="46" height="26" rx="7" fill="#f4f6f8" stroke="#cbd5e1"/>
+      <text x="319" y="97" font-size="10" fill="#475569" text-anchor="middle">d1</text>
+      <path d="M319,106 C305,118 296,118 288,122" fill="none" stroke="#94a3b8" marker-end="url(#spp-arw)"/>
+      <path d="M319,106 C333,118 342,118 350,122" fill="none" stroke="#94a3b8" marker-end="url(#spp-arw)"/>
+      <rect x="262" y="124" width="44" height="26" rx="7" fill="#f4f6f8" stroke="#cbd5e1"/>
+      <text x="284" y="141" font-size="9.5" fill="#475569" text-anchor="middle">d2a</text>
+      <rect x="332" y="124" width="44" height="26" rx="7" fill="#f4f6f8" stroke="#cbd5e1"/>
+      <text x="354" y="141" font-size="9.5" fill="#475569" text-anchor="middle">d2b</text>
+      <text x="319" y="176" font-size="10.5" fill="#64748b" text-anchor="middle">树加宽的是验证候选</text>
+      <text x="319" y="194" font-size="10.5" fill="#64748b" text-anchor="middle">起草仍要 k 次串行前向</text>
+      <text x="319" y="224" font-size="10.5" fill="#94a3b8" text-anchor="middle">（验证形状见图 6）</text>
+
+      {/* 右栏：并行块起草 */}
+      <text x="535" y="62" font-size="12.5" font-weight="bold" fill="#334155" text-anchor="middle">并行块起草（DFlash）</text>
+      <text x="535" y="84" font-size="10.5" fill="#0a7a50" text-anchor="middle">1 次草稿前向</text>
+      <line x1="535" y1="89" x2="535" y2="99" stroke="#0f9d68" marker-end="url(#spp-ok)"/>
+      <rect x="452" y="102" width="166" height="86" rx="10" fill="#f2f8fa" stroke="#0085a1"/>
+      {/* anchor + mask 词块 */}
+      <rect x="458" y="116" width="34" height="28" rx="6" fill="#d9eef3" stroke="#0085a1"/>
+      <text x="475" y="134" font-size="10" fill="#006377" text-anchor="middle">锚点</text>
+      {[0, 1, 2].map((i) => (
+        <g>
+          <rect x={498 + i * 40} y="116" width="34" height="28" rx="6" fill="#f4f6f8" stroke="#cbd5e1"/>
+          <text x={515 + i * 40} y="134" font-size="10" fill="#94a3b8" text-anchor="middle">空</text>
+        </g>
+      ))}
+      <line x1="466" y1="162" x2="604" y2="162" stroke="#64748b" marker-start="url(#spp-bi)" marker-end="url(#spp-bi)"/>
+      <text x="535" y="180" font-size="9.5" fill="#64748b" text-anchor="middle">块内双向注意力，块间隔离</text>
+      <line x1="535" y1="192" x2="535" y2="202" stroke="#0f9d68" marker-end="url(#spp-ok)"/>
+      <text x="535" y="218" font-size="10.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">target 一次验证，规则不变</text>
+      <text x="535" y="235" font-size="10" fill="#64748b" text-anchor="middle">双向注意力仅限草稿侧</text>
+    </g>
+  </svg>
+</figure>

@@ -16,6 +16,7 @@ import SpecVerifyFigure from "../../components/SpecVerifyFigure.astro";
 import SpecTimelineFigure from "../../components/SpecTimelineFigure.astro";
 import SpecConserveFigure from "../../components/SpecConserveFigure.astro";
 import SpecTreeFigure from "../../components/SpecTreeFigure.astro";
+import SpecParallelFigure from "../../components/SpecParallelFigure.astro";
 
 在[《图解大模型（入门篇）》](/blog/图解大模型-一口气搞懂大模型的骨架/)里我们算过一笔账：70B 参数的模型，FP16 权重约 140GB，一张 H100 SXM 的显存带宽约 3.35TB/s，自回归生成每个新词时，光把权重从显存搬到片上就要约 42ms。但这一步真正用于计算的时间只占零头——大部分时间 GPU 计算单元在**等数据从显存搬过来**。
 
@@ -25,7 +26,7 @@ import SpecTreeFigure from "../../components/SpecTreeFigure.astro";
 
 *图 1：自回归每生成一个词都要搬一遍权重；长条是等待，计算只是末尾的一小截。*
 
-这篇讲四件事：**是什么（流程）→ 为什么答案不变（数学保证）→ 草稿从哪来（五种做法）→ 到底能快多少（算账）→ 工程上怎么落地 → 什么时候别用**。
+这篇讲四件事：**是什么（流程）→ 为什么答案不变（数学保证）→ 草稿从哪来（六种做法，含 2026 年成熟的并行块草稿）→ 到底能快多少（算账）→ 工程上怎么落地 → 什么时候别用**。
 
 ## 1. 关键观察：这一趟权重，能顺便多带几个词吗？
 
@@ -136,9 +137,9 @@ $$
 
 讲完「答案为什么不变」，自然进入下一个问题：**这些便宜的草稿，到底是谁写的？**
 
-## 4. 草稿从哪来：五种典型做法
+## 4. 草稿从哪来：六种典型做法
 
-所有方案都在回答同一个问题：**便宜的候选 token，谁来出？** 按「要不要额外模型」分，有零模型、小模型、挂小头、原生模块四大类。
+所有方案都在回答同一个问题：**便宜的候选 token，谁来出？** 按「要不要额外模型」分，有零模型、小模型、挂小头、原生模块四大类。4.1–4.5 的草稿都是逐 token 串行起草；最后的 4.6 不是第五大家族——DFlash/DSpark 仍属「挂小头」（轻量 draft、吃 target 隐藏特征、共享 embedding），变的是起草方式：一次前向并行出整块。无论哪种起草方式，第 3 节的验证规则都原样成立。
 
 ### 4.1 Prompt Lookup：零模型，从输入里「抄」
 
@@ -160,6 +161,86 @@ $$
 
 [DeepSeek-V3 的 MTP](https://arxiv.org/abs/2412.19437) 把「多 token 预测头」直接做进模型并联合训练（详见[注意力机制演进](/blog/注意力机制演进-从mha到gqa与mla/)中 MTP 一节）。推理时这个模块可以直接当 proposer，和主干共享 embedding 与输出头，是「训练目标即推理草稿器」的做法。
 
+### 4.6 DFlash 与 DSpark：一次前向出一整块的并行草稿
+
+前面五种草稿器有个共同形状：逐 token 串行起草，出 $k$ 个候选就要跑 $k$ 次前向。回看 5.2 的公式 $S\approx\mathrm{E}[L]/(k\cdot c+r)$，分母里的 $k\cdot c$ 就是花在关键路径上的「草稿税」——候选链越长，税越重。这带来两堵墙：一是草稿延迟随候选数线性增长，草稿器被迫做浅；二是**后缀接受率衰减**（suffix decay），越靠后的草稿建立在越多前驱之上，错一个后面全废。这里先给 5.1 节一个台阶：那里假设每个位置接受率都是恒定的 $\alpha$，是记账用的简化；真实系统里逐位置接受率系统性递减，这个现象就叫 suffix decay，串行草稿下它的成因是错误前驱的传播。矛盾在于：验证侧早在 6.2 的 tree attention 就实现了一次前向验一棵树，起草侧却还在一步一词地串行——能不能让草稿也一次出一整块？
+
+[DFlash](https://arxiv.org/abs/2602.06036)（ICML 2026）给出的答案是一个 5 层的轻量 draft adapter：输入 1 个已知词（anchor，锚点，推理时就是上一轮 target 给出的 bonus token）加 $k-1$ 个 mask 位（待填的空），**一次前向就输出整块所有位置的预测**，target 模型保持冻结、仍按第 3 节规则并行验证。
+
+用比喻帮助理解：这像做完形填空时不一个空一个空地往下填，而是看一眼上下文，把一整段的所有空一次填完。这个比喻有明确边界：DFlash 的论文名叫 block diffusion（块扩散），沿用的是「mask 去噪」叫法，但它**没有图像扩散那种连续加噪、多轮迭代的时间步，推理就是一次前向**，块与块之间仍是严格自回归。还要注意，块内双向注意力只发生在草稿器内部（这些空本来就是一起猜的），target 验证时用的还是原来的因果掩码，第 3 节的无损证明一个字都不用改。机构事实也钉一下：DFlash 论文作者署名 UC San Diego，「Z-Lab」是代码与检查点发布所用的 GitHub 组织/项目品牌名，没有公司署名，与 DeepSeek 没有作者关系。
+
+<SpecParallelFigure />
+
+*图 5：三种起草体制——链式要 $k$ 次串行前向，树状加宽了验证候选但起草仍串行，并行块把起草压成 1 次前向；块内双向仅限草稿侧，target 验证规则不变。*
+
+一次填完一段空，凭什么填得准？DFlash 把 target 多个中间层的隐藏特征注入 draft 的每一层当「参考资料」：draft 自己只产生查询（Q），target 特征作为额外的键值（K/V）条目贴进每层注意力。相比之下，EAGLE-3 只在 draft 入口把 target 特征融合一次，信号随层数加深被逐层混合、稀释。这套 KV injection 的机械结构（抽哪几层、投影多大）放在折叠区。
+
+并行起草也有副作用：各个位置只按各自的概率独立出词、不看彼此搭配，容易把两条各自通顺的接法拼成谁也没走过的病句，论文里的例子是拼出 "of problem"。先澄清术语：这里说的「模态」指概率分布的多个峰（也就是多种都通顺的接法），**不是图文音视频那个多模态**。并行版 suffix decay 也源于此：离 anchor 越远，位置能拿到的条件信息越弱。[DSpark](https://arxiv.org/abs/2607.05147)（北京大学与 DeepSeek-AI，2026-07 预印本）保留 DFlash 的并行骨干，在上面打两个补丁把顺序性找回来，合称**半自回归**——块与块之间仍串行自回归，一块之内并行出词：
+
+- **Markov 顺序头**（补丁 1）：并行骨干出完整块初稿后，再加一道从左到右的便宜重扫，每个词只参考前一个词做小幅修正（Markov 就是「只依赖前一个状态」的假设），把「各猜各的」变回「有先有后」，同时治住错误传播和条件衰减两种 suffix decay。
+- **置信度调度**（补丁 2）：每个草稿位学一个置信度，含义是「假设前面的词全被接受，这一位也能活下来」的概率；引擎按自己预先 profile 的容量曲线（论文叫 SPS，可理解为「这批规模下每秒跑得动几步」）决定这一轮验证几个候选——中等负载约 4–6 个、高负载自动收缩。
+
+它为什么仍然无损？关键在调度的位置：两步之前的旧置信度只决定「这一轮买几个候选」，**不参与任何一个词的接受判定**，判卷用的还是第 3 节那套规则；论文把这个性质叫非预见性的因果屏障，形式化论证在折叠区。代价也要写明：低接受率的复杂查询上，整块草稿的计算不可回收，比链式方案一次只废一个 token 更粗（呼应 7.1）。
+
+数字怎么读？先记规则：同一个模型，换个数据集就能从约 6× 掉到 2.8×，换成生产引擎还能继续掉，倍数必须连同模型规模、硬件、后端、并发一起读。
+
+| 口径 | 条件（摘） | 结果 |
+| --- | --- | --- |
+| 论文离线 · DFlash | H200 / Transformers 研究后端，Qwen3-8B 目标，block 16 | greedy 4.86×、接受长度 ≈6.5；单点高水位约 6.1×（4B 6.09 / 8B 6.08） |
+| 论文离线 · DSpark | DeepSpec 同框架同数据重训，block 7、关闭调度 | 接受长度比 DFlash 高 16.3–18.4%、比 EAGLE-3 高 26.7–30.9% |
+| 论文生产 · DSpark | DeepSeek-V4 preview，基线 MTP-1，同吞吐下单用户生成速度 | Flash +60–85%、Pro +57–78% |
+| 第三方引擎 | vLLM 在 8×MI300X/ROCm（2026-08，预发布构建），吞吐口径 | 0.73–2.87×，多个配置低于 1.0（最低 0.73×） |
+| 本文生产口径 | 第 5.3 节综合 | 常见 1.5–3× |
+
+最能说明「口径决定倍数」的是同一个 Qwen3-8B 目标：DFlash 论文在 H200、Transformers 研究后端下报约 4.9×，而 vLLM 在 MI300X 的 serving 实测里，**DFlash** 只有约 1.1–1.27×——研究后端与生产引擎的差距，比方法本身的差距还大（同目标的 DSpark 跨度则是 0.73–1.63×）。即便在论文口径内，MT-Bench 这类聊天任务 greedy 下也只有 2.75–2.85×（temp=1 再降到 2.47–2.67×），远不如数学/代码；离线接受长度的对比是 DeepSpec 同框架、同数据重训的公平口径，和 4.4 节 EAGLE 在 Vicuna 上的数字不能横比。
+
+生态收口成三句。训练侧，DeepSeek 开源的 [DeepSpec](https://github.com/deepseek-ai/DeepSpec)（MIT）把 Eagle3、DFlash、DSpark 三套草稿器的训练与评测放在一个仓，但它只管训练评测、不含 serving，默认配置要单机 8 卡、约 38TB 的 target 隐藏特征缓存。serving 侧，[SGLang](https://www.lmsys.org/blog/2026-07-06-dspark-sglang/) 已开源含置信度调度的完整路径，团队自评是 vanilla 版、「复现机制与曲线、不复刻绝对数字」；vLLM 主线已能跑 dflash/dspark，但 2026-08 的实测路径没有启用置信度裁剪，llama.cpp 走单机 GGUF 且 DSpark 暂时只支持 Qwen3 backbone，版本门槛与操作规则见折叠区。命名撞车再提醒一次：**DFlash 是草稿方法**、**DeepSeek-V4-Flash 是目标模型**，只是名字都带 Flash；站内[模型图鉴](/models/deepseek-v4.1-flash.html)里 V4.1-Flash 卡片写的「DSpark 投机解码」就是本节这套机制。
+
+收束一句：并行块换掉的是起草的步数，换不掉 target 的验证规则，输出分布无损的结论不变；它能兑现多少收益，仍要回到 5.3 的 1.5–3× 生产口径和第 7 节的开关决策。
+
+<Expand title="折叠 A：DFlash 的机制细节、训练与消融数字">
+
+- **KV injection 机械结构**：从 target 第 2 层到倒数第 3 层均匀抽 5 层 hidden states，拼接后经 RMSNorm 加一个 $D\times 5D$ 的共享投影融合，注入每个 draft 层的 K/V；target 特征只作额外 KV 条目，绕过 draft 的 Q 投影、FFN 与自注意力更新。投影层在 Qwen3.5-35B-A3B（BF16）上约 42MB，相对 70GB 级 target 可忽略。论文消融：同样的块扩散草稿器，KV injection 的接受长度 $\tau$（即 5.1 的 $\mathrm{E}[L]$）约 4.2，换成 EAGLE 式入口融合只有 3.5。
+- **规格**：draft 默认 5 层（Qwen3-Coder 用 8 层）、block size 默认 16（LLaMA-3.1 用 10）；共享并冻结 target 的 embedding 与 LM head，只训练 draft Transformer 层；块内双向基于 Flex Attention 的稀疏掩码、块间隔离。
+- **训练**：mask 去噪加交叉熵，位置损失权重 $w_k=\exp(-(k-1)/\lambda)$，其中 $\lambda$ 是论文的衰减常数（block 16 取 7、block 10 取 5、block 8 取 4），强调块内早期 token——早期错了后面全作废；约 80 万样本、6 epochs；训练时 anchor 从 response 随机采样，兼做数据增强。
+- **消融**：去掉 target 特征条件化后只剩约 2.65–3.73×；5 层 draft 的综合加速优于 8 层；block「大块训练、小块推理」泛化成立、反向不成立，这给 7.1 的动态 block 提供了依据。
+- **完整数字**：Table 1（H200/Transformers，Qwen3-4B/8B，block 16）greedy 4.91×/4.86×（接受长度 6.54/6.49），temp=1 为 4.24×/4.03×，同表 EAGLE-3(16) 只有 1.68–1.81×；单点高水位 4B 6.09×（$\tau$=7.84）、8B 6.08×（$\tau$=7.87），论文 intro 统称约 6.1×。Table 3（SGLang + FA4、单卡 B200）Qwen3-8B MATH500 并发 1 时 5.1×，并发 32 降到 2.8×。Table 5（LLaMA-3.1-8B，block 10）GSM8K 并发 1 时 DFlash 2.4× vs EAGLE-3 1.6×，并发 32 对手跌到 0.6× 时 DFlash 仍有 1.6×。
+- **术语源流**：block diffusion 一脉承自 Arriola et al. 的 [Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models](https://arxiv.org/abs/2503.09573)（ICLR 2025 Oral）提出的 BD3-LM——块间自回归、块内离散 mask 去噪；它与图像扩散的区别是用离散 token 而非连续高斯噪声，推理也没有多步噪声日程。
+
+</Expand>
+
+<Expand title="折叠 B：DSpark 半自回归与置信度调度的细节">
+
+- **Markov 头**：在并行骨干的基础 logits 上叠加转移偏置 $B=W_1W_2$（低秩分解，默认秩 256），一阶依赖前一个 token；另有 RNN 头选项但非默认。顺序头在 batch 128、块长从 4 到 16 时只增加 0.2%–1.3% 的整轮延迟；论文实测 2 层 DSpark 的接受长度就超过 5 层 DFlash。
+- **置信度标签**：$c^{*}=1-\frac{1}{2}\lVert p_d-p_t\rVert_1$，即 1 减去 draft 与 target 分布的总变差距离（两个分布差多少的标准度量，0 为相同、1 为完全不同）；再用顺序温度缩放（STS）做保序校准，期望校准误差 ECE 从 3%–8% 降到约 1%，ROC-AUC 0.81–0.90。前缀存活概率为各位置信度之积 $\prod c$。
+- **调度与无损**：引擎预先 profile 一条容量曲线 SPS（意译：这批规模下每秒跑得动几步），按前缀存活概率给批内候选排序、贪心截断每请求的验证预算。理论版用 early-stopping 保证非预见性（non-anticipating，即调度只能使用已经产生的信息），但生产系统没有上线：一是它和 CUDA Graph 的连续 replay 冲突，二是 ZOS（要求当前步结束前就知道下一步 batch 尺寸的调度约束）会让同步调度卡住 GPU 流水线。论文附录 A 给了反例：非因果的回顾式全局调度输出 (0.85, 0.15)，而 target 真实分布是 (0.7, 0.3)，证明事后优化会引入偏差。生产版改用两步滞后的异步调度——旧置信度只定容量 $K$，当前步仍按最新置信度排序，异步性本身构成因果屏障。
+- **后续工程化**：SGLang（2026-07）用 ragged 变长验证加按打包后总 token 数分层捕获 CUDA Graph，工程化绕过了这个冲突，说明它是工程取舍而不是方法的本质限制。
+- **离线表四个前提**：temp=1.0、固定块长、关闭置信度调度（隔离草稿质量）、block 7；目标模型四个（Qwen3-4B/8B/14B 加 Gemma4-12B）。Qwen3-4B 接受长度示例（GSM8K / MT-Bench）：EAGLE-3 5.14 / 2.39，DFlash 5.40 / 3.07，DSpark 6.11 / 3.64。
+- **生产规格 DSpark-5**（$k=5$）：3 个 MoE 层（mHC，MoE 超连接，结构可回链 [V4.1-Flash 图鉴](/models/deepseek-v4.1-flash.html)）加 128 窗口滑窗注意力，配 Markov 头；训练数据 Open-PerfectBlend 130 万样本、10 epochs。论文 33 位作者 = 30 位 DeepSeek 独占署名加 3 位北大署名（其中程鑫为双机构），共 5 位共同一作。
+
+</Expand>
+
+<Expand title="折叠 C：引擎生态快照（2026-12，接口月度演进，以官方文档为准）">
+
+四个角色各管一段：
+
+| 生态 | 职责与状态 |
+| --- | --- |
+| DeepSpec | 训练/评测仓（MIT），含 Eagle3/DFlash/DSpark，无 serving 代码；默认 8 卡、约 38TB target 缓存；checkpoint 用 non-thinking 数据训练，thinking 目标需重新微调 |
+| SGLang | 含置信度头 + STS + SPS 表 + ragged 验证的完整 serving 路径，`--speculative-algorithm DSPARK`；团队自评 vanilla，「复现机制与曲线、不复刻绝对数字」 |
+| vLLM | method 可选 dflash/dspark；2026-08 实测基于 0.23.1rc1.dev1120 预发布构建且需手动开 V2 model runner，当时未启用置信度裁剪；2026-12 文档新增通用 `enable_adaptive_verification`，它与 DSpark 置信度头的关系未文档化；文档自标 developer preview |
+| llama.cpp | b10658+，`--spec-type draft-dflash/draft-dspark`；GGUF 转换须 `--target-model-dir` 继承 target 的 tokenizer 与 embedding，不匹配则不初始化；DSpark 仅 Qwen3 backbone 是 llama.cpp 集成层限制（vLLM 已测 Gemma4-31B 目标） |
+
+- **版本门槛**（z-lab/dflash README）：vLLM 0.28.0+、SGLang 0.5.19+、llama.cpp b10658+、oMLX 0.6.3+。本地 vLLM 0.21 教程仓自查：有 dflash、零 dspark。
+- **操作规则**：block = anchor + N，vLLM 文档原话是 N 取「block size minus one」（block 16 则 N 最大 15）；llama.cpp 的 `--spec-draft-n-max` 会被钳制到训练块长。注意两引擎口径不一致——vLLM 博客曾用 block 7 的 checkpoint 扫到 N=15，不能互相假设。
+- **置信度截断**（llama.cpp master）：`--spec-draft-p-min P`，默认 0 为关闭，大于 0 要求草稿带 confidence head。
+- **两种配置形状**：一是独立 draft 件，speculative-config 含 method/model/num_speculative_tokens 三键；二是 V4 捆绑件（DeepSeek-V4-Flash-DSpark 等），草稿模块与基座在同一仓，模型卡原话是「not a new model…additional module attached」，配置无 model 键，具体命令以官方模型卡为准。
+- **前置匹配与显存**：draft 必须匹配 target 的 hidden size、词表、tokenizer 与目标层（vLLM 侧 preflight，Gemma 系还要 triton_attn 后端；llama.cpp 侧不匹配直接不初始化）；draft 虽只是 5 层小适配器仍额外占权重显存，大目标实测要 TP2/TP4，上线留 headroom。
+- **checkpoint 三套命名**：z-lab `<Target>-DFlash`、RedHatAI `<target>-speculator.{dflash,dspark}`、DeepSpec `dspark_<target>_block7`；DeepSpec 公开件只覆盖 Qwen3-4B/8B/14B 与 gemma-4-12B。
+- **后继项目**：llama.cpp master 已收录 DFlash2、LiLiCorr（各有独立小节）；vLLM 最新 developer preview 文档目录也收录 LiLiCorr（独立文档页）与腾讯 DSpine（复用 dflash serving 路径，method 值仍为 dflash，由 checkpoint 元数据选择模型）。并行草稿家族仍在月度迭代，本节只覆盖 DFlash/DSpark 两个源头。
+
+</Expand>
+
 | 方法 | 草稿来源 | 额外模型 | 额外训练 | 严格无损口径 |
 | --- | --- | --- | --- | --- |
 | Prompt Lookup | prompt/已生成文本中的 n-gram | 无 | 无 | 贪心/采样框架下均可 |
@@ -167,6 +248,8 @@ $$
 | Medusa | 目标上的多个解码头 | 无独立模型 | 需训练头 | 标准 RS 无损；typical 近似 |
 | EAGLE-1/2/3 | 吃隐藏特征+embedding 的轻量头 | 无独立模型 | 需训练头 | 配标准拒绝采样 |
 | DeepSeek MTP | 训练在模型里的预测模块 | 无（共享主干） | 联合训练 | 配目标校验 |
+| DFlash | target 特征条件化的 block diffusion 并行草稿（一次前向出整块） | 无独立模型（轻量 adapter，共享冻结 embedding/头） | 需训练 draft 层 | target 冻结并行验证，接受规则同第 3 节 |
+| DSpark | DFlash 骨干加 Markov 顺序头、置信度预算调度 | 同上 | 需训练 | 调度只裁验证预算、不改接受规则（详见 4.6） |
 
 <Expand title="扩展阅读：其他草稿路线（了解即可）">
 
@@ -252,11 +335,17 @@ $$
 
 <SpecTreeFigure />
 
-*图 5：链式候选一条路走到黑；树状候选一次验证多条分叉，树掩码保证分支之间互不可见。*
+*图 6：链式候选一条路走到黑；树状候选一次验证多条分叉，树掩码保证分支之间互不可见。*
+
+链与树都是串行草稿框架内加宽候选；4.6 的并行块换掉的则是起草步数。两者在验证侧殊途同归——都是「掩码加一次前向」，第 3 节的接受规则不变。
 
 ### 6.3 验证前向怎么调度
 
 第 2 节说过，目标的验证前向是 **Prefill 形态**（一次吃 $1+k$ 个位置），不是 Decode。引擎靠 **chunked prefill** 把它切成小块、和其他请求的正常 Decode 步混在同一批里执行（详见[一次推理的旅程](/blog/一次推理的旅程-prefill与decode/)第 7 节），避免一次大验证阻塞全队。这也是第 1 节「Prefill 阶段没有便车」的工程含义：投机给 Decode 加活，混批调度负责把活摊平。
+
+4.6 的 DSpark 置信度调度和这里的混批调度是两个正交层次，别混：前者决定**批内每个请求这一轮提交几个验证位**（改的是 proposal 形状），后者决定**这些工作在哪一批混着执行**（管的是批处理通道）；前者并不替换 chunked prefill，裁出的候选仍走同一条混批通道。
+
+> **时间锚（置信度裁剪的引擎现状）**：截至 2026-08，vLLM 官方实测路径没有启用 DSpark 的置信度前缀裁剪，提交的是完整 proposal（原文 "This feature was not active in the vLLM path"）；2026-12 的 vLLM 文档新增了通用 `enable_adaptive_verification` 开关，但它与 DSpark 置信度头的关系尚未文档化。要跑论文里的完整置信度调度，目前看 SGLang 路径（见 4.6 折叠 C）。
 
 ### 6.4 显存与容量的两笔账
 
@@ -272,6 +361,7 @@ $$
 - **发散创作、高温采样**：草稿命中的是「最常规的延续」，温度越高、答案越发散，$\alpha$ 越低；
 - **短会话 / 短输出**：草稿权重和树 KV 的常驻成本摊不平；
 - **长链思维链上的朴素 token 草稿**：推理轨迹多解，token 级 exact-match 误杀率高（[SCoT 论文](https://arxiv.org/abs/2504.19095)报告超过 5k token 的难题上外挂草稿反而更慢）；有效的做法是原生 MTP 或「思考段落」粒度的草稿。
+- **并行块草稿的整块废算**：DFlash/DSpark 一次起草一整块，低接受率的复杂查询上这一整块计算都不可回收，废算粒度比链式方案一次一个 token 更粗（DSpark 论文自陈局限）；缓解靠动态 block——DFlash 消融证明大块训练、小块推理的泛化成立，反向不成立。
 
 ### 7.2 贪心用户
 
@@ -281,10 +371,17 @@ $$
 
 | 场景 | 建议 |
 | --- | --- |
-| 低并发交互 / 代码 / 模板化文本 / RAG 复述 / 长输出 | 开：n-gram 零成本先试，或 EAGLE/原生 MTP |
+| 低并发交互 / 代码 / 模板化文本 / RAG 复述 / 长输出 | 开：n-gram 零成本先试，或 EAGLE/原生 MTP/并行块（DFlash、DSpark，护栏见下） |
 | 高并发吞吐服务 | 先压测；按 QPS 动态开关注销，别默认全开 |
 | 发散写作、高温、短会话、超长开放推理 | 关，或只在模型自带原生草稿头时小预算试 |
 | 离线批处理（没有延迟 SLA） | 通常关，把算力留给总吞吐 |
+
+其中并行块草稿（DFlash、DSpark）要同时满足四个前置：
+
+1. **有匹配的 checkpoint**：公开件主要覆盖 Qwen3、Gemma4 与 V4 捆绑件，自定义目标自训要 8 卡级资源（见 4.6 折叠 C）；
+2. **引擎支持对应形态**：完整置信度调度目前看 SGLang，vLLM 路径截至 2026-08 尚未启用裁剪；
+3. **按 $N=3/7/11/15$ 压测、从 $N=7$ 起试**，接受长度不达标即关——第三方实测里多个配置倒亏（最低 0.73×）；
+4. **thinking 目标的草稿需用 thinking 数据重新微调**：DeepSpec 公开件是 non-thinking 数据训练的。
 
 它和其他推理优化也不是替代关系：
 
@@ -317,6 +414,10 @@ $k+1$ 个：$k$ 个草稿，加上第 $k+1$ 位置的 bonus token。bonus 用的
 不是。只有独立草稿模型是两套权重两套 KV；Medusa/EAGLE 是目标模型上的小预测头，读目标的隐藏特征，额外 KV 很小；MTP 与主干共享 embedding/输出头。所有方案里，被接受位置的目标 KV 都会留下复用，草稿和落选分支的临时 KV 在每轮后释放。
 </Expand>
 
+<Expand title="Q6：DFlash 论文报过约 6× 加速，为什么不能说投机解码能快 6 倍？并行起草又为什么不破坏无损性？">
+分两问。(a) 数字要连同条件逐层拆：目标规模是 8B 级小模型，不能外推到 70B；后端是 H200 上的 Transformers 研究后端，不是生产引擎；约 6.1× 是 MATH-500 的单点高水位（4B 6.09 / 8B 6.08），同论文 MT-Bench 聊天任务 greedy 仅 2.75–2.85×；换成 serving 口径，并发 32 时降到 2.8×；同一个 Qwen3-8B 目标，DFlash 在 vLLM/MI300X 上仅约 1.1–1.27×，且多个配置倒亏、最低 0.73×。本文 5.3 的 1.5–3× 才是常见生产口径。(b) 无损性靠三层保住：块内双向注意力只在草稿器内部；target 验证仍是因果掩码、第 3 节接受规则没变；置信度调度只改每轮验证预算、不参与任何接受判定。
+</Expand>
+
 ## 9. 参考资料
 
 **奠基论文**
@@ -331,18 +432,24 @@ $k+1$ 个：$k$ 个草稿，加上第 $k+1$ 位置的 bonus token。bonus 用的
 5. Li et al., [EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty](https://arxiv.org/abs/2401.15077)（ICML 2024）
 6. Li et al., [EAGLE-2 / EAGLE-3](https://arxiv.org/abs/2406.16858)
 7. DeepSeek-AI, [DeepSeek-V3 Technical Report（MTP）](https://arxiv.org/abs/2412.19437)（2024）
-8. Fu et al., [Break the Sequential Dependency of LLM Inference Using Lookahead Decoding](https://arxiv.org/abs/2402.02057)
-9. Elhoushi et al., [LayerSkip](https://arxiv.org/abs/2404.16710)（ACL 2024）
-10. Miao et al., [SpecInfer](https://arxiv.org/abs/2312.07104)（OSDI 2024）
-11. Timor et al., [Accelerating LLM Inference with Lossless Speculative Vocabulary Decoding（TLI/SLEM）](https://arxiv.org/abs/2502.05202)（ICML 2025）
+8. Chen et al., [DFlash: Block Diffusion for Flash Speculative Decoding](https://arxiv.org/abs/2602.06036)（ICML 2026）
+9. Cheng et al., [DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation](https://arxiv.org/abs/2607.05147)（2026 预印本）
+10. DeepSeek-AI, [DeepSpec 训练仓](https://github.com/deepseek-ai/DeepSpec) 与 Z-Lab, [DFlash 官方仓](https://github.com/z-lab/dflash)（均为 MIT）
+11. SGLang Team, [DSpark in SGLang](https://www.lmsys.org/blog/2026-07-06-dspark-sglang/)（2026-07）
+12. vLLM, [Exploring Speculative Decoding in vLLM on AMD GPUs](https://vllm-project.github.io/2026/08/23/speculative-decoding-amd-gpus.html)（2026-08）
+13. llama.cpp 官方文档 [Speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)（master）
+14. Fu et al., [Break the Sequential Dependency of LLM Inference Using Lookahead Decoding](https://arxiv.org/abs/2402.02057)
+15. Elhoushi et al., [LayerSkip](https://arxiv.org/abs/2404.16710)（ACL 2024）
+16. Miao et al., [SpecInfer](https://arxiv.org/abs/2312.07104)（OSDI 2024）
+17. Timor et al., [Accelerating LLM Inference with Lossless Speculative Vocabulary Decoding（TLI/SLEM）](https://arxiv.org/abs/2502.05202)（ICML 2025）
 
 **成本、评测与推理链场景**
 
-12. Snell et al., [Scaling LLM Test-Time Compute Optimally](https://arxiv.org/abs/2408.03314)（2024）
-13. [Speculative Chain-of-Thought (SCoT)](https://arxiv.org/abs/2504.19095)（2025）
-14. [AMD ATOM R1-MTP 部署指南](https://github.com/Rocm/vllm-ascend) 与 vLLM MTP proposer 文档（原生 MTP 加速报告，具体数字以官方发布为准）
-15. vLLM, [How Speculative Decoding Boosts vLLM Performance by up to 2.8x](https://vllm.ai/blog/2024-10-17-spec-decode)
-16. vLLM 文档：[Speculative Decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding.html)、[`--speculative-config`](https://docs.vllm.ai/)
+18. Snell et al., [Scaling LLM Test-Time Compute Optimally](https://arxiv.org/abs/2408.03314)（2024）
+19. [Speculative Chain-of-Thought (SCoT)](https://arxiv.org/abs/2504.19095)（2025）
+20. [AMD ATOM R1-MTP 部署指南](https://github.com/Rocm/vllm-ascend) 与 vLLM MTP proposer 文档（原生 MTP 加速报告，具体数字以官方发布为准）
+21. vLLM, [How Speculative Decoding Boosts vLLM Performance by up to 2.8x](https://vllm.ai/blog/2024-10-17-spec-decode)
+22. vLLM 文档：[Speculative Decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding.html)、[`--speculative-config`](https://docs.vllm.ai/)
 
 **站内延伸**
 
