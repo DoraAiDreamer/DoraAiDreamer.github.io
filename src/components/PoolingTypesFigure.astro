@@ -1,0 +1,109 @@
+---
+// 五种池化在同一张 4×4 隐状态表上的取数方式：
+// 序列级 CLS/LAST/MEAN（一条序列→一个结果），token 级 ALL/STEP（→每 token 一个结果）
+// 总表数字设计成 MEAN 列均值可手算：[2, 1.5, 1.5, 2]
+// 注意：CLS 标签用拼接写法，避免连续 <[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]> 被环境层替换成 BOS 全名
+const clsLabel = "[" + "CLS" + "]";
+const tableRows: [string, number[]][] = [
+  [clsLabel, [2, 1, 0, 3]],
+  ["我", [4, 2, 1, 0]],
+  ["爱", [0, 3, 2, 1]],
+  ["猫", [2, 0, 3, 4]],
+];
+---
+<figure>
+  <svg viewBox="0 0 880 540" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="pt-ar" markerWidth="8" markerHeight="8" refX="5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+      <filter id="pt-shadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0b2a3a" flood-opacity="0.08"></feDropShadow>
+      </filter>
+    </defs>
+
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" text-anchor="middle">
+      <text x="440" y="26" font-size="14" font-weight="bold" fill="#0c5f74">同一张 [n, d] 隐状态表，五种池化只是「选哪些行、怎么合并」</text>
+
+      <!-- ========== 左侧总表 ========== -->
+      <text x="150" y="58" font-size="12.5" font-weight="bold" fill="#0c5f74">贯穿例子：4 个 token × d=4</text>
+      {
+        tableRows.map((row, r) => (
+          <g>
+            <rect x="50" y={78 + r * 40} width="58" height="34" rx="6" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.3"></rect>
+            <text x="79" y={100 + r * 40} font-size="12.5" font-weight="bold" fill="#334155">{row[0]}</text>
+            {row[1].map((v, c) => (
+              <g>
+                <rect x={116 + c * 42} y={78 + r * 40} width="38" height="34" rx="6" fill="#ffffff" stroke="#d8e6ee" stroke-width="1.2"></rect>
+                <text x={135 + c * 42} y={100 + r * 40} font-size="12" fill="#475569">{v}</text>
+              </g>
+            ))}
+          </g>
+        ))
+      }
+      {['d1', 'd2', 'd3', 'd4'].map((h, c) => (
+        <text x={135 + c * 42} y={70} font-size="10.5" font-weight="bold" fill="#94a3b8">{h}</text>
+      ))}
+      <rect x="46" y="74" width="200" height="170" rx="10" fill="none" stroke="#0085a1" stroke-width="1.5" stroke-dasharray="5,4"></rect>
+      <text x="146" y="268" font-size="11" fill="#5b7a86">每行是一个 token 的隐状态向量</text>
+      <text x="146" y="288" font-size="11" fill="#5b7a86">MEAN 手算 = 各列求平均 → [2, 1.5, 1.5, 2]</text>
+
+      <!-- ========== 右侧五卡（迷你网格 + 高亮） ========== -->
+      <!-- 卡片渲染参数：cx/cy 位置，title，粒度，高亮模式 -->
+      {
+        [
+          { cx: 312, cy: 50, t: 'CLS 池化', g: '序列级 · 双向模型默认', mode: 'cls' },
+          { cx: 592, cy: 50, t: 'LAST 池化', g: '序列级 · 因果模型默认', mode: 'last' },
+          { cx: 312, cy: 206, t: 'MEAN 池化', g: '序列级 · 逐维平均', mode: 'mean' },
+          { cx: 592, cy: 206, t: 'ALL 池化', g: 'token 级 · 全部原样输出', mode: 'all' },
+          { cx: 312, cy: 362, t: 'STEP 池化', g: 'token 级 · 标记位过滤', mode: 'step' },
+        ].map((card) => (
+          <g>
+            <rect x={card.cx} y={card.cy} width="260" height="138" rx="12" fill="#ffffff" stroke="#d8e6ee" stroke-width="1.3" filter="url(#pt-shadow)"></rect>
+            <text x={card.cx + 130} y={card.cy + 22} font-size="12.5" font-weight="bold" fill="#0c5f74">{card.t}</text>
+            <text x={card.cx + 130} y={card.cy + 38} font-size="10.3" fill="#94a3b8">{card.g}</text>
+            {/* 迷你 4×4 网格，格 24×15，起点 (cx+18, cy+50) */}
+            {Array.from({ length: 4 }).map((_, r) =>
+              Array.from({ length: 4 }).map((_, c) => {
+                let fill = '#f4f6f8';
+                let stroke = '#e2e8f0';
+                if (card.mode === 'cls' && r === 0) { fill = '#d9eef3'; stroke = '#0085a1'; }
+                if (card.mode === 'last' && r === 3) { fill = '#fdf0e0'; stroke = '#e6a23c'; }
+                if (card.mode === 'mean') { fill = r === 3 ? '#e4f5ec' : '#f7fafc'; stroke = r === 3 ? '#0f9d68' : '#e2e8f0'; }
+                if (card.mode === 'all') { fill = '#e4f5ec'; stroke = '#0f9d68'; }
+                if (card.mode === 'step' && (r === 3 || c === 3)) { fill = r === 3 ? '#fdf0e0' : '#fbe3e3'; stroke = r === 3 ? '#e6a23c' : '#e67e7e'; }
+                return (
+                  <rect x={card.cx + 20 + c * 25} y={card.cy + 50 + r * 16} width="22" height="13.5" rx="3" fill={fill} stroke={stroke} stroke-width="1.1"></rect>
+                );
+              })
+            )}
+            {/* 各卡注释 */}
+            {card.mode === 'cls' && <text x={card.cx + 130} y={card.cy + 126} font-size="10.6" fill="#006377">取第一个位置（首位 CLS 行）</text>}
+            {card.mode === 'last' && <text x={card.cx + 130} y={card.cy + 126} font-size="10.6" fill="#b97a1f">取最后一个位置（「猫」行）</text>}
+            {card.mode === 'mean' && <text x={card.cx + 130} y={card.cy + 126} font-size="10.6" fill="#0a7a50">四行按列平均，绿行即结果</text>}
+            {card.mode === 'all' && <text x={card.cx + 130} y={card.cy + 126} font-size="10.6" fill="#0a7a50">整张表原样返回，不做合并</text>}
+            {card.mode === 'step' && (
+              <text x={card.cx + 130} y={card.cy + 126} font-size="10.2" fill="#b14a4a">橙=step_tag_id 选行，红=returned_ids 选列</text>
+            )}
+          </g>
+        ))
+      }
+
+      <!-- 第六卡：粒度图例 -->
+      <g>
+        <rect x="592" y="362" width="260" height="138" rx="12" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.3"></rect>
+        <text x="722" y="386" font-size="12" font-weight="bold" fill="#334155">两种输出粒度</text>
+        <rect x="610" y="400" width="12" height="12" rx="3" fill="#d9eef3" stroke="#0085a1"></rect>
+        <text x="630" y="410" font-size="10.8" fill="#475569" text-anchor="start">序列级：一条序列 → 一个向量/分数</text>
+        <text x="630" y="428" font-size="10.3" fill="#94a3b8" text-anchor="start">CLS / LAST / MEAN（embed、classify）</text>
+        <rect x="610" y="446" width="12" height="12" rx="3" fill="#e4f5ec" stroke="#0f9d68"></rect>
+        <text x="630" y="456" font-size="10.8" fill="#475569" text-anchor="start">token 级：一条序列 → 每 token 一个结果</text>
+        <text x="630" y="474" font-size="10.3" fill="#94a3b8" text-anchor="start">ALL / STEP（token_embed、token_classify）</text>
+      </g>
+
+      <!-- 底部 take-away -->
+      <line x1="40" y1="512" x2="840" y2="512" stroke="#e2e8f0" stroke-width="1.3" stroke-dasharray="4,5"></line>
+      <text x="440" y="532" font-size="11.5" font-weight="bold" fill="#0c5f74">取数方法本身不引入新参数（后处理 head 才可能带线性层）；让向量好用的是专门微调，不是取数动作本身</text>
+    </g>
+  </svg>
+</figure>

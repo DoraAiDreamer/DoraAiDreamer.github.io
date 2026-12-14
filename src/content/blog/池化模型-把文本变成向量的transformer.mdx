@@ -1,0 +1,344 @@
+---
+title: "池化模型：把文本变成向量的 Transformer"
+subtitle: "从 CLS/LAST/MEAN 到 vLLM Pooler——embedding、reranker 与 RAG 流水线的机制与工程口径（对齐 v0.35.0）"
+date: 2026-12-12
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "推理加速"
+  - "vLLM"
+  - "Embedding"
+  - "RAG"
+---
+
+import Expand from "../../components/Expand.astro";
+import PoolGenCompareFigure from "../../components/PoolGenCompareFigure.astro";
+import PoolingTypesFigure from "../../components/PoolingTypesFigure.astro";
+import ScoreArchFigure from "../../components/ScoreArchFigure.astro";
+import PoolLifecycleFigure from "../../components/PoolLifecycleFigure.astro";
+import RagPipelineFigure from "../../components/RagPipelineFigure.astro";
+
+> 聊天机器人靠 Transformer 一个词一个词地吐字，但 RAG 检索、文本聚类、rerank 精排这些场景需要的不是「下一个词」，而是把一整段话压成一个向量或一个分数。做这件事的模型与 LLM 共用同一副骨架，只在出口换了一个叫 Pooler 的零件，vLLM 官方文档把它们统称为 **pooling models（池化模型）**。本文讲清三件事：池化这个动作到底在算什么、四种任务与三种打分架构怎么分工、vLLM 怎样用同一套推理引擎承接它们。事实口径对齐 vLLM 最新版 v0.35.0（2026-12-08 发布）、官方文档快照 2026-12-02 与 main 分支源码。
+
+## 开篇：一笔能自己算的账
+
+假设你有一个 10,000 条句子的语料库，要找出语义最相似的一对。最笨的办法是把所有句子两两配对、每对都送进模型打一次相关度分。配对的组合数是：
+
+$$
+\frac{n(n-1)}{2} = \frac{10000 \times 9999}{2} = 49{,}995{,}000
+$$
+
+将近 5,000 万次双句模型前向。Sentence-BERT 论文（EMNLP 2019，[arXiv 1908.10084](https://arxiv.org/abs/1908.10084)）给出过实测：在一块 V100 GPU 上，这件事要跑约 **65 小时**——注意这是 2019 年的硬件口径，别拿今天的显卡去对账。
+
+换一个思路：让每句话各自过一次模型、变成一个向量（10,000 次编码，论文实测约 5 秒），之后所有相似度都用向量之间的方向夹角来算（余弦矩阵约 0.01 秒）。65 小时对 5 秒，差距约 4.7 万倍。
+
+那么问题来了：**是什么模型把一整段话变成了一个向量？它在 Transformer 的出口处到底做了什么？** 这个「把一串 token 的隐状态收成一个结果」的动作就叫 pooling（池化），这类模型统称池化模型。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **pooling（池化）**：把 `[n, d]` 的逐 token 隐状态规约成一个向量或一组向量的动作。
+- **hidden states（隐状态）**：Transformer 每层产出的、每个位置一个 `d` 维向量。
+- **embedding（嵌入向量）**：一段数据被编码成的数值向量，语义相近的文本向量方向也相近。
+- **reranker（精排器）**：对检索候选逐对打分、重新排序的模型。
+- **bi-encoder / cross-encoder**：两种打分架构，前者各自编码、后者拼接后联合编码，第 3 节细讲。
+- **pooler（池化层）**：模型出口处执行池化的模块，vLLM 里分为「取数方法 + 后处理头」两层。
+
+</Expand>
+
+## 1. 池化模型是什么：不生成 token 的 Transformer
+
+先用一个生活化的画面建立直觉。一篇文章有 n 个 token，像一本书有 n 页，每页记了 d 行笔记（就是隐状态的维度）。生成式模型像「接着写新书页」，一页一页往下续写；池化模型像「交读书报告」，把这本书浓缩成一页摘要（一个向量），或者交出一组逐页批注（每个 token 一个向量）。
+
+下面给规范定义。池化模型与聊天机器人**共用完全相同的 Transformer 骨架**，区别只在出口：生成式模型在最后一层隐状态上接 LM Head 投影到词表、再采样出 token，存在一个逐词循环的 decode 阶段；池化模型把 LM Head 换成 Pooler，直接吐出向量、类别或分数。它没有 decode、没有采样、也没有投机 token——vLLM 源码注释里写得很直白："Pooling has no speculative tokens"。需要收窄的一点是：没有 decode 不等于只有一次前向，在 chunked prefill 下，一次请求的 prefill 本身可能被切成多个分块、跨多个调度步执行，第 5 节会展开。
+
+<PoolGenCompareFigure />
+
+*图 1：同一副 Transformer 主干，出口分叉成生成式与池化式两条路；差别在出口零件，不在主干。*
+
+vLLM 文档把 NLP 任务粗分为自然语言理解（NLU）与自然语言生成（NLG）两类，池化模型服务的是前者。它们通常不生成内容、功能单一、要求极低延迟、跑在成本受限的硬件上。关于模型规模，文档的原话用的是 "typically" 和 "generally"：纯文本模型**典型**在 10 亿参数以下、多模态模型**典型**在 100 亿以下——这是观察，不是硬门槛。反例就在一线产品里：intfloat/e5-mistral-7b-instruct 是 70 亿参数的文本嵌入模型（出自 [arXiv 2401.00368](https://arxiv.org/abs/2401.00368)），Qwen3-Embedding-8B 达到 80 亿参数。而且越来越多池化模型直接由大语言模型微调而来，能持续吃到主干模型的能力进步。
+
+命名上补一句：「pooling models」是 vLLM 文档的叫法，工业界更常说 embedding 模型、reranker 模型，本文按 vLLM 口径统一称池化模型。
+
+这个出口替换在本站 [《图解 Transformer》第 5 节](/blog/图解transformer-从self-attention到llama/)已经埋过伏笔：那里讲生成式模型的收尾是 `Final Norm → LM Head → 取最后位置`，池化模型要回答的，正是「不取词表分数、那取什么」。
+
+## 2. 核心动作：把 [n, d] 收成结果
+
+### 2.1 一张能跟着算的 4×4 表
+
+用一个贯穿全节的最小例子。输入 4 个 token：首位的 CLS 特殊分类 token，加上「我」「爱」「猫」，假设隐状态维度 d=4。最后一层给出下面这张表，每行是一个 token 的隐状态向量：
+
+| token | d1 | d2 | d3 | d4 |
+| --- | --- | --- | --- | --- |
+| CLS | 2 | 1 | 0 | 3 |
+| 我 | 4 | 2 | 1 | 0 |
+| 爱 | 0 | 3 | 2 | 1 |
+| 猫 | 2 | 0 | 3 | 4 |
+
+五种池化方法都是在这张表上做文章。先记住读书报告的类比：只交第一页、只交最后一页、把各页笔记逐位平均成一页、原封不动交全部页、只交折过角的几页——对应下面的 CLS、LAST、MEAN、ALL、STEP。类比的边界也要先说清：书的每一页内容不同质，而隐状态每个位置同维度、同分布；「平均」只是逐维算术平均，不是什么语义摘要，取数方式本身并不保证产出的向量好用（2.4 节有实测教训）。
+
+<PoolingTypesFigure />
+
+*图 2：五种池化在同一张隐状态表上的取数方式；序列级三法输出一个结果，token 级两法输出每 token 一个结果。*
+
+### 2.2 序列级三法：CLS、LAST、MEAN
+
+**CLS 池化**取第一个位置的隐状态，是 BERT 类双向自注意力模型的默认做法。BERT 论文（[arXiv 1810.04805](https://arxiv.org/abs/1810.04805)）的原话是：每个序列的第一个 token 总是特殊分类 token，它对应的最终隐状态被用作整段序列的聚合表示。在我们的表里，CLS 的结果就是第一行 `[2, 1, 0, 3]`。
+
+**LAST 池化**取最后一个位置的隐状态，是 GPT 类因果自注意力模型的默认做法，表里对应「猫」那一行 `[2, 0, 3, 4]`。
+
+**MEAN 池化**把所有 token 的隐状态按维度求平均。Sentence-BERT 论文明确写了 "The default configuration is MEAN"，Sentence Transformers 库沿用至今。读者可以自己验算上表：四行逐列平均得到 `[2, 1.5, 1.5, 2]`。
+
+为什么 BERT 取首位、GPT 取末位？这里要分清**硬约束**和**预训练约定**两个层次。
+
+- 因果模型取 LAST 是信息可达性的硬约束。因果掩码是下三角矩阵，第一个位置只能看见它自己，只有最后一个位置读过完整序列；要一个代表整段话的向量，末位是唯一读过全文的位置。这与 [《图解 Transformer》5.3 节](/blog/图解transformer-从self-attention到llama/)「推理为什么只取最后位置」是同一个机制。
+- 双向模型取 CLS 只是预训练约定。双向注意力下每个位置都互相可见、都读过全文，取哪个位置在理论上都行；BERT 把下一句预测（NSP）的分类头挂在 CLS 位上，才让首位成为约定俗成的聚合位，MEAN 或 LAST 同样可行。
+
+### 2.3 token 级两法：ALL 与 STEP
+
+**ALL 池化**不做任何合并，把全部位置的隐状态原样输出，一张 `[n, d]` 的表进、同形状的表出。命名实体识别（NER）、token 级嵌入、ColBERT 的延迟交互都依赖它。
+
+**STEP 池化**在 ALL 的基础上做过滤，而且 vLLM 的两个配置参数分别作用在不同的轴上，不能混为一谈（源码 `tokwise/poolers.py` 的 StepPool）：
+
+- `step_tag_id` 是**选行**：按标记 token 的 id 定位到表中的特定位置，只保留这些行。过程奖励模型（PRM）在每个推理步末尾放一个标记 token，取的就是这些标记位的状态。
+- `returned_token_ids` 是**选列**：从词表维度里抽出指定的类别列。PoolerConfig 的注释原文称它们是 "indices for the vocabulary dimensions"，例如 Math-Shepherd 系 PRM（[arXiv 2312.08935](https://arxiv.org/abs/2312.08935)）只抽 good、bad 两个类别对应的列。
+
+一次完整的 PRM 读取是「先选行、再抽列」。STEP 继承自 AllPool，因此也能配合分块 prefill 工作。
+
+### 2.4 历史教训：取数动作本身不保证质量
+
+池化方法没有任何可学习参数，只是选行、合并，那随便选一个位置就能得到好的句向量吗？不能。Sentence-BERT 论文 Table 1 在 7 个文本相似度任务（6 个 STS 系列加 SICK-R，指标是 Spearman 等级相关系数，越高越一致）上测过未经微调的裸 BERT：
+
+| 表示方式 | 平均 Spearman ρ |
+| --- | --- |
+| 平均 GloVe 词向量 | 61.32 |
+| 裸 BERT 的 MEAN 向量 | 54.81 |
+| 裸 BERT 的 CLS 向量 | **29.19** |
+
+裸 BERT 直接取 CLS 只有 29.19 分，连平均 GloVe 都不如；MEAN 的 54.81 同样低于 GloVe。经过孪生网络有监督微调（在 NLI 数据上做分类、回归或三元组目标训练）之后，SBERT 才跳到 70 分以上。所以本文的钉死结论是：**五种取数方法本身都不引入新参数，区别只是选哪些行、按列怎么合并；让向量真正「好用」的是专门的有监督微调，不是取数动作本身。**
+
+需要补充一层工程结构：vLLM 里完整的 Pooler 等于「取数 method ＋ 后处理 head」。无参数的只是 method 这一层；head 可能带参数——分类头是一个线性层，Sentence Transformers 的 Dense 投影也是可学习的。embed 任务的 head 做 L2 归一化，classify 任务的 head 做 softmax 或 sigmoid，可以用 `use_activation=False` 关掉。它和 LLM 的 LM Head 是同名不同物：LM Head 把 d 维扩到词表 V 维，Pooler 的 head 不扩维，只做归一化或概率包装。
+
+<Expand title="MEAN 的工程细节：padding、FP32 累加与分块报错">
+
+HuggingFace 里做 MEAN 要靠 attention mask 把 padding 位置排除掉。vLLM 没有 padding：一个 batch 的 token 被拼成一条扁平序列，MEAN 池化（`seqwise/poolers.py` 的 MeanPool）用 segment 编号把各序列的隐状态分别累加，再除以该序列真实的 prompt 长度，天然没有 padding 问题。
+
+两个实现细节：累加一律转成 FP32 进行，避免 BF16 下大数求和的精度漂移；为控制显存，按 16 MiB 一块分块累加。设置 `VLLM_BATCH_INVARIANT` 后会改成逐序列单独求和，因为 GPU 上的 `index_add_` 不保证确定性。
+
+另外，CLS 和 MEAN 要求一次看到完整序列，遇到 partial prefill（分块 prefill 的中间块）会直接抛 `RuntimeError("partial prefill is not supported with CLS/MEAN pooling")`，生产环境的处理办法在第 5 节。
+
+</Expand>
+
+## 3. 四个任务与三种打分架构
+
+### 3.1 四个任务：按输出粒度分两档
+
+vLLM 当前有四个池化任务，先按「一条序列产出几个结果」分两档：
+
+| 粒度 | 任务 | 输出 | 典型用法 |
+| --- | --- | --- | --- |
+| 序列级 | `embed` | 每条序列一个向量 | RAG 向量化、聚类、稀疏 embedding（如 SPLADE） |
+| 序列级 | `classify` | 每条序列一组类别概率 | 文本分类、奖励模型、rerank |
+| token 级 | `token_embed` | 每个 token 一个向量 | ColBERT、多向量检索、late chunking |
+| token 级 | `token_classify` | 每个 token 一组类别 | NER 命名实体识别、强制对齐、bge-m3 稀疏检索 |
+
+reranker（精排器）是 classify 的一个特化子类：输入是两个 prompt（查询与文档）、输出类别数 `num_labels=1`，那一个数就是相关度分数。奖励模型里，对整段回答打一个分的结果奖励模型（ORM）走 classify，对每个推理步分别打分的过程奖励模型（PRM）走 token_classify，它在 RLHF 中扮演人类偏好的代理（见 InstructGPT，[arXiv 2203.02155](https://arxiv.org/abs/2203.02155)）。
+
+一个容易归错类的例子是 SPLADE（[arXiv 2107.05720](https://arxiv.org/abs/2107.05720)）：它学理上借用 MLM 分类头产生词表级的稀疏权重，但 vLLM 把它注册为 `BertSpladeSparseEmbeddingModel`（naver/splade-v3），在任务分类里属于 embed 用法下的稀疏 embedding，不是 classify。
+
+### 3.2 三种打分架构：考官类比与时间线
+
+RAG 里「查询和文档怎么打分」有三种架构，这是本节的重点。先用考官的画面建立直觉，再给规范定义。
+
+**cross-encoder（交叉编码器）**：像同一位考官把查询和文档拼在一起通读一遍再打分。规范说法是一个模型做一次联合前向，两段文本在同一次注意力计算里互相可见，输出一个相关度分。它最准，但每一对组合都要现场劳烦考官一次，没有任何东西可以提前准备。它对应 classify 任务。
+
+**bi-encoder（双编码器）**：像学生各自提前写好一页纸自述入库，考官只比对两份自述的方向夹角。规范说法是查询和文档各自独立编码成单个向量，打分时只做一次余弦相似度。这里有个必须点明的围栏：bi-encoder 不是「两个不同的编码器」，训练时它是权重共享的孪生网络，两份自述出自同一个模子。文档侧的向量可以离线全部算好、放进 ANN 索引——ANN 即近似最近邻索引，用亚线性成本找最近向量。它对应 embed 任务。
+
+**late-interaction（延迟交互，代表是 ColBERT，[arXiv 2004.12832](https://arxiv.org/abs/2004.12832)）**：像双方各自提前备好一叠关键词卡片，查询时让查询的每张卡片去文档的卡片堆里找最匹配的一张，把匹配分累加。规范说法是编码阶段两边各自只做 self-attention、互不可见（没有 cross-attention），把查询与文档的交互推迟到查询时刻，这个交互算子叫 MaxSim：
+
+$$
+S_{q,d} = \sum_{i \in [|E_q|]} \max_{j \in [|E_d|]} \left(E_{q_i} \cdot E_{d_j}^{\top}\right)
+$$
+
+即查询的每个 token 向量，在文档所有 token 向量里取点积最大的一个，再对查询侧求和。MaxSim 是纯向量算子，不含可学习参数。它对应 token_embed 任务。
+
+<ScoreArchFigure />
+
+*图 3：沿「编码时 → 入库时 → 查询时」时间线对比三种架构；交互发生得越晚，可预计算的部分越多。*
+
+「晚」晚的是打分交互，不是注意力——ColBERT 编码时两边根本不见面。三者的成本阶可以落到复杂度上：bi-encoder 是 O(n) 次编码（可离线）加每对 O(d) 点积；late-interaction 的文档编码离线，查询时每对付 O(Nq×Nd) 的 MaxSim；cross-encoder 每对都要一次完整的 O((nq+nd)²) 注意力前向，且无法预计算。
+
+精度与成本的排序要加围栏：通常精度 cross ≥ late > bi、成本反过来，但这是经验阶次不是定理，存在数据集反转。ColBERT 论文的原话是效果与 BERT reranker "competitive"（竞争力相当）。具体数字限 MS MARCO top-1000 重排、V100、2020 年的条件：论文摘要只给数量级结论（快两个数量级、每查询 FLOPs 少四个数量级）；正文 Table 1 的精确值是重排延迟 BERT-base 10,700 ms 对 ColBERT 61 ms（约 170 倍，正文措辞 "over 170× in latency"），每查询 FLOPs 97T 对 7B（约 13,900 倍；论文引言另有 14,000 倍的取整说法，两个数同源、不是两次独立测量）。
+
+### 3.3 L2 归一化：为什么余弦能变成点积
+
+再补一个数学细节。先给直觉：考试按正确率排名而不是按答题字数排名——归一化把所有向量拉成单位长度，之后只比方向。规范地说，L2 归一化让向量满足 ‖x‖₂ = 1；**当查询和文档两边都做了单位归一化后**，点积在数值上等于余弦相似度，ColBERT 的 MaxSim 因此可以直接用点积实现。围栏是双边条件：只有一边归一化、或用 `use_activation=False` 取未归一化向量时，这个等式不成立；归一化丢弃了模长信息，需要靠模长表达置信度的场景不能开。更系统的归一化讨论见站内 [《归一化：从数学到工业实践》](/blog/归一化-从数学到工业实践/)。
+
+<Expand title="reranker 的两条技术路线，以及与 generative_scoring 的边界">
+
+经典 reranker 是一个线性分类头：拼接后的隐状态过一层线性层输出 1 维 logit，再 softmax/sigmoid。
+
+新一派用 token 概率打分，代表是 Qwen3-Reranker（[arXiv 2506.05176](https://arxiv.org/abs/2506.05176)）：模型输出 yes/no 两个 token 的概率，相关度分是 e^P(yes) 除以 e^P(yes) 与 e^P(no) 之和。在 vLLM 里加载它是**两件套**，缺一件都跑不起来：
+
+1. hf-overrides 把 yes/no 的 logit 接进分类头，文档给出的命令含 `"classifier_from_token": ["no", "yes"]`、`"is_original_qwen3_reranker": true` 等字段；
+2. score template（如 qwen3_reranker.jinja）负责把查询和文档按模型要求的格式拼成 prompt，它只管文本拼装。
+
+另有一个容易混的端点 `/generative_scoring`：它属于 **generate 任务**而非池化——让普通 CausalLM 算出指定 label token 出现的对数概率，再在 label 集合上 softmax（两个 label 时就是 P0/(P0+P1)）。它与池化的 Score API 是两条独立路径，选型时不要混。
+
+</Expand>
+
+## 4. vLLM 怎么承接池化模型
+
+先回答一个自然的疑问：既然 bi-encoder 这么便宜，为什么还要在推理引擎里支持它？因为生产环境不想为「生成」和「池化」两类模型维护两套服务栈——一套引擎同时serve 聊天机器人和嵌入服务，监控、扩缩容、批处理逻辑都能复用。
+
+### 4.1 自动探测、模型转换与配置优先级
+
+启动时 `--runner auto` 是默认值，vLLM 按模型架构自动选择 pooling runner，绝大多数情况不用手动指定 `--runner pooling`。但有反例：VLM2Vec、DSE-Qwen2 这类模型与生成式视觉模型架构相同，文档用 Important 框明确要求必须显式传 `--runner pooling`，否则会被当成生成模型启动。
+
+原生池化模型实现了 `VllmModelForPooling` 接口、自带 Pooler；没实现的架构，vLLM 会按命名规则自动 `--convert`。文档规范表是三行 pattern：
+
+| 架构名特征 | 转换后任务 |
+| --- | --- |
+| `*ForTextEncoding`、`*EmbeddingModel`、`*Model` | embed（含 token_embed） |
+| `*ForRewardModeling`、`*RewardModel` | embed（含 token_embed） |
+| `*For*Classification`、`*ClassificationModel` | classify（含 token_classify） |
+
+表外的生成式架构（包括各种 `ForCausalLM`）走 `as_embedding_model` / `as_seq_cls_model` 兜底装饰器动态生成适配器类。这里纠正一个常见误读：动态类名的规则是先剥掉 ForCausalLM、ForConditionalGeneration、ChatModel、LMHeadModel 这些生成后缀，再拼上 ForEmbedding 或 ForSequenceClassification，例如 Qwen3ForCausalLM 变成 Qwen3ForEmbedding（源码 `models/adapters.py` 的 `_get_pooling_model_name`）。文档模型表里的上标 "C" 是「自动转换」的脚注标记，**不是类名后缀**，不存在 Qwen3ForCausalLMC 这种类。转换的默认池化是 embed 配 LAST 加 L2 归一化、classify 配 LAST 加 softmax；官方同时警告，自动转换能用，但效果通常不如专门训练的池化模型。
+
+配置解析遵循三级优先级，逐字段独立生效：`--pooler-config` 显式指定 ＞ Sentence Transformers 的 modules.json 元数据 ＞ 架构与任务默认值。两个易错点：序列级默认 LAST、token 级默认 ALL；分类激活函数（softmax 还是 sigmoid）不能用 pooler-config 选择，由 HuggingFace config 的 problem_type 决定，只能设 `use_activation=False` 退回原始 logits。旧的 `normalize` 参数已删除，传了会直接 ValueError。
+
+### 4.2 API 地图
+
+离线与在线接口一一对应：
+
+| 用法 | 离线 API | 在线端点 |
+| --- | --- | --- |
+| 嵌入 | `LLM.embed` | `/v1/embeddings`（OpenAI 兼容）、`/v2/embed`（Cohere） |
+| 分类 | `LLM.classify` | `/classify` |
+| 打分 / 精排 | `LLM.score` | `/score`、`/v1/score`、`/rerank`（三路径，兼容 Cohere 与 Jina 两种接口） |
+| 通用入口 | `LLM.encode` | `/pooling`（输出可为嵌套 list） |
+
+两个容易踩的细节：token_embed 在线也走 `/v1/embeddings`，但返回的是 token 或 chunk 向量矩阵，属于 vLLM 扩展、不是标准 OpenAI 响应结构，通用 OpenAI 客户端会不认；token_classify 在线只有 `/pooling` 一个入口。另外，被移除的是 `task="encode"` 这个**任务名**，`LLM.encode()` 这个**方法**至今保留，仍是所有池化模型的通用入口，两者别混。
+
+### 4.3 生命周期：只有 prefill 的推理
+
+<PoolLifecycleFigure />
+
+*图 4：池化请求走完 prefill（可能分块）与 Pooler 即结束，没有 decode；调度、缓存、并行这套基础设施与生成模型共用。*
+
+池化请求进系统后只待在 prefill 队列里，前向产出的隐状态直接交给 Pooler 取数、过 head、返回，请求即结束。但「只有 prefill」不代表浪费了引擎：continuous batching 让随到的池化请求照样动态合批（见 [《连续批处理》](/blog/连续批处理-每个迭代步重新组批/)），前缀缓存、LoRA、PP、量化这些能力全部照常复用——这正是统一服务栈的价值。prefill 与 decode 的性能差异在 [《一次推理的旅程》](/blog/一次推理的旅程-prefill与decode/)有完整推导。
+
+<Expand title="在线服务的四个开关与限制">
+
+- **批量上限**：`/v1/embeddings`、`/pooling`、`/classify` 默认单请求最多 1,024 条；scoring/rerank 请求里的每个输入列表同限；IO 插件自定义并校验自己的 payload。调它要用启动期环境变量 `VLLM_MAX_COMPLETION_PROMPTS`，调大直接抬高峰值显存，不是无成本开关。
+- **cache_salt**：多个调用方共享前缀缓存时，用一个不可预测的 salt 隔离各自的缓存条目。API schema 约束长度 1–1024 字符，文档示例建议 43 字符的 base64 编码（对应 256-bit 熵）。注意这个 1024 是字符串字符数，与上面 1,024 条批量上限毫无关系。
+- **`--trust-request-mm-kwargs`**：多模态请求的 `media_io_kwargs` 与 `mm_processor_kwargs` 默认被服务端拒发，因为它们能改变媒体加载与预处理；确需放行才显式开这个开关。
+- **flash-maxsim**：main 分支的 `vllm/v1/pool/flash_maxsim` 提供融合 Triton kernel（Triton 是面向 GPU 的自定义算子 DSL，起源 NVIDIA、现支持 AMD 等后端）加速 MaxSim，默认开启，`--disable-flash-late-interaction` 回退参考实现（此 flag 为源码口径，文档页未列）。它 GPU 限定、CPU 不支持，kernel 内有 `is_cuda` 断言；ROCm 能否走通取决于 Triton 后端，ImportError 或运行异常时自动回退，而且只在 late-interaction 的引擎侧打分路径生效，不是每次 token_embed 请求都会跑。
+
+</Expand>
+
+<Expand title="版本时间线：从 Embedding API 到四个池化任务">
+
+以下时间点均逐 tag 核对过 release notes 与 `vllm/tasks.py` 的任务枚举：
+
+- **v0.4.3（2024-06）**：PR #3734 首次发布 Embedding API，伴随 e5-mistral-7b-instruct。更早的 PR #3187、#3677 均未合入，不要引用。
+- **v0.6.5（2024-12）**：PR #10769 等一批改动把 embedding 模型重构为 pooling adapter、类与 API 统一改名 pooling、任务拆分。
+- **v0.11.1（2025-11-18）**：旧的 `encode` 任务拆分为 `token_embed` 与 `token_classify`，新增 `plugin`（v0.11.0 的枚举里还有 encode，v0.11.1 已消失）。
+- **v0.19（2026-04）**：`score` 任务在代码枚举中移除（v0.18 尚在）；官方文档对外统一表述为 "score task has been removed in v0.21"——代码移除与文档宣告分属两个版本。
+- **v0.21.0（2026-05-15）**：硬移除多任务（multitask）支持，默认任务不符时需显式 `PoolerConfig(task=...)`。
+- **v0.24**：`LLM.reward` 方法移除，奖励模型改用 `LLM.encode` 配 classify 类任务。
+- **v0.35.0（2026-12-08）**：当前最新版，即本文事实基线。
+
+</Expand>
+
+## 5. 工程边界与高级特性
+
+### 5.1 性能免责声明：什么时候该用、什么时候别用
+
+vLLM 文档对池化模型有一段罕见的诚实声明：当前支持主要为了便利（primarily for convenience），**不保证**比直接用 HuggingFace Transformers 或 Sentence Transformers 有性能优势，后续优化跟踪在 issue #21796（一个针对 embedding 任务的 RFC，2025-07-29 提出，目前仍 open）。
+
+两个半场要对称着看。可能更慢的场景：单流离线大批量、小型 BERT 模型、没有并发；而且 GteModel、JinaEmbeddingsV3 等在 vLLM 内本就走 Transformers modeling backend（文档说明日志里不会有 fallback 警告），吃不到原生 kernel。仍然值得用 vLLM 的场景：高并发在线服务里，池化请求与到达请求动态合批；一个引擎同时提供生成与池化、统一技术栈；前缀缓存配合 cache_salt 做公共前缀复用与多租户隔离（机制见 [vLLM 调度 5](/blog/vllm-调度5-相同前缀为什么不用重算/)）；LoRA 多适配器、PP 切分 7B/8B 级大池化模型（见 [《并行部署》](/blog/并行部署-一张模型怎么拆到多张gpu上/)）、量化与多模态同引擎。一句话：单机批处理未必赢，统一服务栈与高并发才是 vLLM 的主场。
+
+### 5.2 chunked prefill 冲突：CLS/MEAN 为什么会报错
+
+V1 引擎默认开启 chunked prefill，长序列超过单步预算就被切块调度。CLS 要第一个位置、MEAN 要全部位置的完整集合，分块的中间步两者都拿不到完整序列，于是运行时直接抛 RuntimeError。生产解法有两个：关掉分块（`--enable-chunked-prefill False`，现行 CLI 也接受 `--no-enable-chunked-prefill`），或把 `max_num_batched_tokens` 调到不小于 max_model_len、让整条序列一个步装下。LAST 没有这个守卫、天然兼容分块；ALL 与 STEP 靠 hidden_states_cache 把每个分块 clone 缓存、序列结束后 concat 拼接，因此支持分块。分块调度的通用机制见 [《ChunkedPrefill》](/blog/chunkedprefill-把长prompt切成节拍器能消化的小块/)。
+
+### 5.3 MRL：套娃一样的可截短向量
+
+Matryoshka Representation Learning（[arXiv 2205.13147](https://arxiv.org/abs/2205.13147)）的画面是俄罗斯套娃：大娃娃打开是同款、按比例缩小的小娃娃。经过 MRL 训练的向量，它的前 k 维本身就是一个可用的较小表示，用 `dimensions` 参数截短即可拿成本换精度。两条围栏必须讲清：第一，不是任何向量切前 k 维都能用——训练时必须对各个前缀维度分别施加损失，否则前几维没有承载完整语义；vLLM 对不支持 MRL 的模型改 dimensions 会直接报错（如 bge-m3 返回 400），防的就是这个误用，未被识别的 MRL 模型可用 `hf_overrides={"is_matryoshka": true}` 手动开启。第二，它改的是向量维度、与模型层数或专家数无关。规格上，Qwen3-Embedding 三个尺寸的满维分别是 0.6B 为 1024、4B 为 2560、8B 为 4096，三者都支持 MRL 截短（各自支持从 32 维起截，不是一个模型有三档满维）；另外 dimensions 上限是模型的输出嵌入维度，该值可能不等于 hidden size。
+
+### 5.4 late chunking：先通读全书，再写章节摘要
+
+传统 RAG 先把长文切块、每块单独编码，块里遇到「这座城市」这种指代时，并不知道第一章出现过的 Berlin。late chunking（[arXiv 2409.04701](https://arxiv.org/abs/2409.04701，Jina AI 2024）反过来：先让长上下文模型把全文整体编码，每个 token 向量都带全文上下文，再在 token 向量层面按块平均出 chunk 向量，论文用的正是 Berlin 文章的例子。它的边界有三条：不扩展模型的上下文窗口，超长文档仍受窗口限制；不减少注意力计算，省的是重复编码与上下文丢失而不是 FLOPs；论文原话是 "almost always yields better"，三模型四数据集平均相对提升 3.63%，并不保证每个数据集都更好。工程限制更多：仅支持纯文本、需要带 aligned offset 的 fast tokenizer、不支持截断与填充；在线只有 token_embed 服务器的 `/v1/embeddings` 支持，`/pooling`、`/v2/embed`、batch API 均不支持，且不能与 chat messages、dimensions 参数同用。
+
+### 5.5 全景：RAG 流水线里的池化模型
+
+<RagPipelineFigure />
+
+*图 5：RAG 的离线侧与在线侧；池化模型负责「找得准」，最后一步才轮到生成模型「答得好」。*
+
+把前面的零件拼起来：离线侧把文档切块、embed 编码、灌进 ANN 索引，这部分一次计算、反复复用；在线侧把用户查询编码、用 bi-encoder 余弦粗排出 top-k、再用 cross-encoder 或 ColBERT MaxSim 精排，最后把精选上下文拼进提示词交给生成式 LLM。粗排图便宜可离线、精排图贵但准，两类池化模型都不生成文本。池化模型管「找得准」，生成模型管「答得好」，而 vLLM 让两者跑在同一套引擎上。
+
+## 自测 6 题
+
+<Expand title="先自己做，再展开答案">
+
+**1. 为什么因果模型默认 LAST、双向模型默认 CLS？哪个是硬约束、哪个是约定？对 GPT 系强行用 CLS 会怎样？**
+
+因果掩码下首位只能看见自己，取首位等于只用第一个 token 的信息表示全文，语义严重不足，所以 LAST 是信息可达性的硬约束；双向模型每个位置都见过全文，CLS 只是 BERT 把 NSP 头挂在首位形成的预训练约定，MEAN/LAST 也合法。
+
+**2. MEAN 就是所有 token 向量相加除以 n，padding token 要不要算？vLLM 为什么不需要 attention mask？**
+
+不能算 padding，否则短序列被大量无意义位置稀释。vLLM 批内无 padding，token 被拼成扁平序列后按 segment 分别累加、再除以各序列真实 prompt 长度，mask 的职责被 segment 编号取代。
+
+**3. 10 万篇文档的 RAG，全部用 cross-encoder 对查询×文档打分可行吗？标准流水线怎么分工？**
+
+不可行，cross-encoder 无法预计算，10 万次联合前向的延迟不可接受。标准做法是 bi-encoder 离线编码加 ANN 粗排收窄到 top-k，再用 cross-encoder 或 ColBERT 对少量候选精排。
+
+**4.（手算 MaxSim）设查询只有 1 个归一化 token 向量 q=(1,0)，文档有 3 个归一化 token 向量 d1=(1,0)、d2=(0,1)、d3=(0.6,0.8)，求 MaxSim 分数；它发生在编码时还是查询时？为什么比整句单向量余弦多保留了词级匹配？**
+
+三个点积分别是 1、0、0.6，取最大得 S=1。MaxSim 发生在查询时（编码阶段两边互不可见）。单向量余弦先把文档压成一个平均向量，词与词的对应关系被平均掉；MaxSim 让查询的每个词各自在文档里找最佳匹配，保留了细粒度的词级对齐。
+
+**5.（加分）一个池化请求经历几个 decode step？CLS/MEAN 为什么和 chunked prefill 冲突、报什么错、生产怎么解？ALL/STEP 为什么能支持分块？**
+
+零个 decode step。CLS/MEAN 需要完整序列一次可见，分块中间步会抛 "partial prefill is not supported" 的 RuntimeError；生产上关闭 chunked prefill 或把 max_num_batched_tokens 调到不小于 max_model_len。ALL/STEP 把每个分块的隐状态 clone 进 hidden_states_cache，序列结束后 concat，因此天然支持分块。
+
+**6.（加分）把没做过 MRL 训练的 embedding 模型 dimensions 改成 64，vLLM 会怎样？为什么不能直接截？另外 L2 双边归一化后点积等于余弦，use_activation=False 时这个等式还成立吗？**
+
+vLLM 直接报错，因为未做 MRL 训练时前 64 维没有承载完整语义，截短得到的是无意义表示（可用 hf_overrides 对确认支持的模型手动开启）。不成立：use_activation=False 返回未归一化向量，点积同时含方向与模长，不再等于余弦。
+
+</Expand>
+
+## 参考资料
+
+**奠基与机制论文**
+
+1. Devlin et al., [BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding](https://arxiv.org/abs/1810.04805)（NAACL 2019）
+2. Reimers & Gurevych, [Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks](https://arxiv.org/abs/1908.10084)（EMNLP 2019）
+3. Khattab & Zaharia, [ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT](https://arxiv.org/abs/2004.12832)（SIGIR 2020）
+4. Formal et al., [SPLADE: Sparse Lexical and Expansion Model for First Stage Ranking](https://arxiv.org/abs/2107.05720)（SIGIR 2021）
+5. Ouyang et al., [Training language models to follow instructions with human feedback（InstructGPT）](https://arxiv.org/abs/2203.02155)（NeurIPS 2022）
+6. Kusupati et al., [Matryoshka Representation Learning](https://arxiv.org/abs/2205.13147)（NeurIPS 2022）
+7. Wang et al., [Text Embeddings by Weakly-Supervised Contrastive Pre-training（E5）](https://arxiv.org/abs/2212.03533)（ACL 2023）
+8. Li et al., [Towards General Text Embeddings with Multi-stage Contrastive Learning（GTE）](https://arxiv.org/abs/2308.03281)（2023）
+9. Wang et al., [Math-Shepherd: Verify and Reinforce LLMs Step-by-step without Human Annotations](https://arxiv.org/abs/2312.08935)（ACL 2024）
+10. Wang et al., [Improving Text Embeddings with Large Language Models（e5-mistral）](https://arxiv.org/abs/2401.00368)（ACL 2024；注意 2401.00361 是物理论文，勿混）
+11. Günther et al., [Late Chunking: Contextual Chunk Embeddings Using Long-Context Embedding Models](https://arxiv.org/abs/2409.04701)（Jina AI，2024）
+12. Qwen Team, [Qwen3 Embedding: Advancing Text Embedding and Reranking Through Foundation Models](https://arxiv.org/abs/2506.05176)（2025）
+
+**官方资料**
+
+13. vLLM 官方文档：[Pooling Models](https://docs.vllm.ai/en/latest/models/pooling_models/)（latest，快照 2026-12-02）及其 embed / classify / scoring / reward / token_embed 子页
+14. vLLM main 分支源码：`vllm/model_executor/layers/pooler/`、`vllm/v1/pool/`、`vllm/model_executor/models/adapters.py`（2026-12 抓取）；RFC issue [#21796](https://github.com/vllm-project/vllm/issues/21796)；PR [#3734](https://github.com/vllm-project/vllm/pull/3734)（v0.4.3）、[#10769](https://github.com/vllm-project/vllm/pull/10769)（v0.6.5）
+
+**站内延伸**
+
+- [图解 Transformer：从 Self-Attention 到 LLaMA](/blog/图解transformer-从self-attention到llama/)——LM Head 与「最后位置」的同源机制
+- [一次推理的旅程：Prefill 与 Decode](/blog/一次推理的旅程-prefill与decode/)——prefill-only 请求的性能含义
+- [连续批处理：每个迭代步重新组批](/blog/连续批处理-每个迭代步重新组批/)——池化请求如何动态合批
+- [ChunkedPrefill：把长 Prompt 切成节拍器能消化的小块](/blog/chunkedprefill-把长prompt切成节拍器能消化的小块/)——分块调度与 CLS/MEAN 冲突的底层机制
+- [vLLM 调度 5：相同前缀为什么不用重算](/blog/vllm-调度5-相同前缀为什么不用重算/)——前缀缓存与 cache_salt
+- [并行部署：一张模型怎么拆到多张 GPU 上](/blog/并行部署-一张模型怎么拆到多张gpu上/)——PP 与大池化模型切分
+- [归一化：从数学到工业实践](/blog/归一化-从数学到工业实践/)——L2 归一化的系统讲解
+- [投机解码：小模型打草稿大模型一次批改](/blog/投机解码-小模型打草稿大模型一次批改/)——为什么池化请求没有投机 token
+- [PagedAttention：给 KV Cache 装上「虚拟内存」](/blog/pagedattention-给kv-cache装上虚拟内存/)——引擎共享的显存管理
+- [推理加速专栏](/inference/)——vLLM 源码级解读合集

@@ -1,0 +1,83 @@
+---
+// 生成式 vs 池化式出口分叉：
+// 同一个 Transformer 主干，上支路接 LM Head + 采样（有 decode 循环），
+// 下支路接 Pooler 吐向量/分数（无 decode、无采样、无投机）
+---
+<figure>
+  <svg viewBox="0 0 780 430" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="pg-ar" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+      <marker id="pg-arblue" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0085a1"></path>
+      </marker>
+      <marker id="pg-arorg" markerWidth="9" markerHeight="9" refX="5.5" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#e6a23c"></path>
+      </marker>
+      <filter id="pg-shadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#0b2a3a" flood-opacity="0.08"></feDropShadow>
+      </filter>
+    </defs>
+
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif" text-anchor="middle">
+      <!-- 标题 -->
+      <text x="390" y="26" font-size="14" font-weight="bold" fill="#0c5f74">同一个 Transformer 主干，差别只在出口</text>
+
+      <!-- 输入 token -->
+      <g font-size="12" font-weight="bold" fill="#334155">
+        <rect x="70" y="178" width="42" height="30" rx="7" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+        <text x="91" y="197">我</text>
+        <rect x="120" y="178" width="42" height="30" rx="7" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+        <text x="141" y="197">爱</text>
+        <rect x="170" y="178" width="42" height="30" rx="7" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+        <text x="191" y="197">猫</text>
+      </g>
+      <text x="141" y="232" font-size="11" fill="#94a3b8">输入 token  ids</text>
+
+      <!-- 主干 -->
+      <rect x="248" y="140" width="150" height="106" rx="14" fill="#f2f8fa" stroke="#0085a1" stroke-width="2" filter="url(#pg-shadow)"></rect>
+      <text x="323" y="182" font-size="13" font-weight="bold" fill="#006377">Transformer 主干</text>
+      <text x="323" y="206" font-size="11.5" fill="#475569">L 层 Block 堆叠</text>
+      <text x="323" y="226" font-size="11.5" fill="#475569">产出 hidden states [n, d]</text>
+
+      <line x1="216" y1="193" x2="244" y2="193" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#pg-ar)"></line>
+
+      <!-- 分叉点 -->
+      <circle cx="412" cy="193" r="4" fill="#64748b"></circle>
+      <path d="M416,193 H452 V112 H496" fill="none" stroke="#0085a1" stroke-width="2" marker-end="url(#pg-arblue)"></path>
+      <path d="M416,193 H452 V252 H496" fill="none" stroke="#e6a23c" stroke-width="2" marker-end="url(#pg-arorg)"></path>
+
+      <!-- ===== 上支路：生成式 ===== -->
+      <rect x="500" y="74" width="126" height="76" rx="12" fill="#d9eef3" stroke="#0085a1" stroke-width="1.8" filter="url(#pg-shadow)"></rect>
+      <text x="563" y="102" font-size="12.5" font-weight="bold" fill="#006377">LM Head</text>
+      <text x="563" y="122" font-size="11" fill="#475569">[d, V] 投影 + 采样</text>
+      <text x="563" y="140" font-size="11" fill="#475569">逐 token 吐字</text>
+      <line x1="630" y1="112" x2="660" y2="112" stroke="#0085a1" stroke-width="1.8" marker-end="url(#pg-arblue)"></line>
+      <g font-size="12" font-weight="bold" fill="#006377">
+        <rect x="664" y="97" width="40" height="28" rx="7" fill="#d9eef3" stroke="#0085a1" stroke-width="1.4"></rect>
+        <text x="684" y="116">的</text>
+      </g>
+      <text x="716" y="116" font-size="15" fill="#0085a1">…</text>
+      <rect x="496" y="158" width="212" height="26" rx="8" fill="#eef6f9" stroke="#9ccadc" stroke-width="1.2"></rect>
+      <text x="602" y="175" font-size="11" font-weight="bold" fill="#006377">有 decode 循环：生成一个再算下一个</text>
+
+      <!-- ===== 下支路：池化式 ===== -->
+      <rect x="500" y="240" width="126" height="76" rx="12" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.8" filter="url(#pg-shadow)"></rect>
+      <text x="563" y="268" font-size="12.5" font-weight="bold" fill="#b97a1f">Pooler 池化层</text>
+      <text x="563" y="288" font-size="11" fill="#475569">取数（CLS/LAST/MEAN…）</text>
+      <text x="563" y="306" font-size="11" fill="#475569">+ 归一化 / softmax 头</text>
+      <line x1="630" y1="278" x2="660" y2="278" stroke="#e6a23c" stroke-width="1.8" marker-end="url(#pg-arorg)"></line>
+      <g>
+        <rect x="664" y="262" width="52" height="32" rx="7" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.4"></rect>
+        <text x="690" y="282" font-size="11" font-weight="bold" fill="#b97a1f">向量 [d]</text>
+      </g>
+      <rect x="496" y="324" width="212" height="26" rx="8" fill="#fef7ec" stroke="#f0d9a8" stroke-width="1.2"></rect>
+      <text x="602" y="341" font-size="11" font-weight="bold" fill="#b97a1f">无 decode / 无采样 / 无投机，只有 prefill</text>
+
+      <!-- 底部 take-away -->
+      <line x1="60" y1="376" x2="720" y2="376" stroke="#e2e8f0" stroke-width="1.3" stroke-dasharray="4,5"></line>
+      <text x="390" y="402" font-size="12" font-weight="bold" fill="#0c5f74">两类模型共用同一副 Transformer 骨架；池化模型把出口的 LM Head 换成 Pooler，不再生成文本</text>
+    </g>
+  </svg>
+</figure>
