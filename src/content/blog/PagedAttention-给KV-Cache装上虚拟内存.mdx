@@ -186,7 +186,7 @@ parallel sampling 省得少是结构性的：它只能共享 prompt，而论文�
 
 分页只是存储，真正让显存转起来的是调度器。
 
-**KV 池有多大，是启动时量出来的，不是拍脑袋配的**：目标占用（`gpu_memory_utilization`，默认 0.9）× 总显存，减去模型权重、再跑一次按 `max_num_batched_tokens` 满规格的 dummy 前向测得峰值激活（CUDA graph 的占用也计入），剩下的除以"每块 × 全部层的 KV 字节数"，得到物理块总数（`num_gpu_blocks`，可用 override 调试）。运维含义：调大批处理规格或多模态分辨率，会反过来吃掉 KV 并发容量。
+**KV 池有多大，是启动时量出来的，不是拍脑袋配的**：目标占用（`gpu_memory_utilization`，vLLM V1（0.21）默认 0.92；早期版本为 0.9）× 总显存，减去模型权重、再跑一次按 `max_num_batched_tokens` 满规格的 dummy 前向测得峰值激活（CUDA graph 的占用也计入），剩下的除以"每块 × 全部层的 KV 字节数"，得到物理块总数（`num_gpu_blocks`，可用 override 调试）。运维含义：调大批处理规格或多模态分辨率，会反过来吃掉 KV 并发容量。
 
 TP 部署下注意一个事实：**块表和块号是中心化的、所有 worker 共享一致**；各卡只是物理上只存自己分到的那部分 attention head 的 KV 分片（SPMD，相同块号、不同 head），不是"每张卡各管一套"。
 

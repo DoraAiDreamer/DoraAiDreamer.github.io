@@ -61,7 +61,7 @@ $$
 - **FlashAttention**（2022/2023）：传统实现反复在显存和 SRAM 之间读写巨大的 $n\times n$ 注意力矩阵，很慢很费显存。FlashAttention 用**分块（tiling）+ 在线 softmax**，一块一块地算注意力并累积，**从不把完整的 $n\times n$ 矩阵写回显存**（IO 感知）。结果和标准注意力完全一致，但显著加速、省显存，已成为训练/推理底层默认。
 - **Ring Attention**（2023）：把超长序列的 K/V **分块放在多张卡上**，各卡环形传递 K/V 块、边传边算，让超过单卡显存的超长序列可以分布式计算，计算结果同样精确。
 
-> 关键直觉：这两个方法**没有动注意力公式**，只是让同样的计算更适合 GPU/多卡。所以它们可以和 GQA/MLA、量化等叠加使用。
+> 关键直觉：这两个方法**没有动注意力公式**，只是让同样的计算更适合 GPU/多卡。所以它们可以和 GQA/MLA、量化等叠加使用。在线 softmax 递推、分块等价性、IO 复杂度账与 FA1–FA4 代际差异的完整推导，见扩展阅读 [FlashAttention：让 n² 矩阵不落地](/blog/flashattention-分块与在线softmax/)。
 
 ## 3. 主线② 降复杂度：稀疏与线性注意力（长序列，近似）
 
@@ -108,7 +108,7 @@ $$
 
 *图（示意）：2026 年前沿模型按层交错三种注意力——线性状态层（显存不随上下文增长）、稀疏检索层（KV 还在但只读 top-k）、精确层（GQA/MLA 兜底）；具体层数比例各模型不同。*
 
-三种「省 KV」路线的边界要钉死（详见待续的 KV 存储专题）：**GQA/MLA 逐 token 缓存（MLA 缓存压缩潜变量）、DSA/QSA 仍逐 token 缓存但稀疏读取、GDN/KDA 不缓存逐 token KV 而只存固定状态**。
+三种「省 KV」路线的边界要钉死（详见 [KV Cache 存储专题](/blog/kv-cache存储-从字节账到mla权重吸收/)）：**GQA/MLA 逐 token 缓存（MLA 缓存压缩潜变量）、DSA/QSA 仍逐 token 缓存但稀疏读取、GDN/KDA 不缓存逐 token KV 而只存固定状态**。
 
 ## 4. 主线③ 省 KV Cache：MQA → GQA → MLA（推理工程主流）
 
@@ -200,7 +200,7 @@ MLA 通常能在与 GQA 相近甚至更好的效果下把 KV Cache 压得更小�
 - **百万级上下文、固定 KV 预算** → 2026 年前沿走**混合栈**：GDN/KDA 线性状态层（显存不随长度增长）打底，DSA/QSA 稀疏层与少量精确层兜底精确检索（Qwen3.8-Flash-Next、GLM-5.3-Flash、DeepSeek-V4-Flash）；
 - ① 精确高效、③ 省 KV 都是**数学等价**优化，可自由叠加；② 是**近似**（稀疏/线性状态），用效果换长度与显存。
 
-**国产模型关注（截至 2026-10）**：DeepSeek 走出 MLA（V2/V3/R1）→ NSA 研究原型 → **DSA token 级稀疏（V3.2）→ CSA/HCA 强压缩（V4-Flash，1M 上下文）** 的完整路线；Qwen 从 GQA（Qwen2/2.5）演进到 **GDN 线性混合（Qwen3-Next、Qwen3.5）与 GDN+QSA（Qwen3.8-Flash-Next）**，并开源 FlashQLA kernel；GLM/智谱从 GQA（GLM-4）到 **MLA+DSA（GLM-5）、KDA 线性混合（GLM-5.3-Flash）**；Kimi/月之暗面的长上下文工程沉淀为 KDA。国产模型在「省 KV Cache → 稀疏读取 → 固定状态记忆」三代路线上都是主力贡献者。各模型运行时 KV 的具体存储形态与 kernel 读取方式，另见后续 KV Cache 存储专题。
+**国产模型关注（截至 2026-10）**：DeepSeek 走出 MLA（V2/V3/R1）→ NSA 研究原型 → **DSA token 级稀疏（V3.2）→ CSA/HCA 强压缩（V4-Flash，1M 上下文）** 的完整路线；Qwen 从 GQA（Qwen2/2.5）演进到 **GDN 线性混合（Qwen3-Next、Qwen3.5）与 GDN+QSA（Qwen3.8-Flash-Next）**，并开源 FlashQLA kernel；GLM/智谱从 GQA（GLM-4）到 **MLA+DSA（GLM-5）、KDA 线性混合（GLM-5.3-Flash）**；Kimi/月之暗面的长上下文工程沉淀为 KDA。国产模型在「省 KV Cache → 稀疏读取 → 固定状态记忆」三代路线上都是主力贡献者。各模型运行时 KV 的具体存储形态与 kernel 读取方式，另见 [KV Cache 存储专题](/blog/kv-cache存储-从字节账到mla权重吸收/)。
 
 ---
 
