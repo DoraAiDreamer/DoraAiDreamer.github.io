@@ -1,0 +1,53 @@
+---
+// 四种 KV 存储形态：存储轴（逐 token 增长 vs 固定状态）× 读取轴（全读 vs 稀疏/状态读出）
+// 与总论 AttnHybridFigure 的层交错视角分工：本图只讲两个独立手柄的落格
+---
+<figure>
+  <svg viewBox="0 0 640 392" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">四种存储形态：压存储与挑读取是两个独立手柄</text>
+
+      {/* 轴标题 */}
+      <text x="356" y="58" font-size="11.5" fill="#475569" text-anchor="middle" font-weight="bold">读取轴 →</text>
+      <text x="196" y="78" font-size="11" fill="#64748b" text-anchor="middle">全量读取</text>
+      <text x="516" y="78" font-size="11" fill="#64748b" text-anchor="middle">top-k 稀疏 / 状态读出</text>
+      <text x="30" y="200" font-size="11.5" fill="#475569" text-anchor="middle" font-weight="bold" transform="rotate(-90 30 200)">存储轴 →</text>
+
+      {/* 左上：逐 token + 全读 */}
+      <rect x="70" y="88" width="252" height="128" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="84" y="110" font-size="11.5" font-weight="bold" fill="#006377">① 完整逐 token：MHA / GQA</text>
+      <text x="84" y="130" font-size="10.5" fill="#334155">存全部 K、V，读取 O(n)；512 / 128 KiB 级</text>
+      <rect x="84" y="142" width="224" height="30" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="196" y="161" font-size="10.5" font-weight="bold" fill="#0a5f78" text-anchor="middle">② 潜变量逐 token：MLA（576 维/层，仍全读）</text>
+      <text x="84" y="194" font-size="10" fill="#64748b">两者都随上下文线性增长，区别只在压缩程度</text>
+
+      {/* 右上：逐 token + 稀疏读 */}
+      <rect x="390" y="88" width="222" height="128" rx="10" fill="#fffaf2" stroke="#e6a23c" stroke-width="1.4"></rect>
+      <text x="404" y="110" font-size="11.5" font-weight="bold" fill="#b97a1f">③ 全量存、挑着读：DSA / QSA</text>
+      <text x="404" y="130" font-size="10.5" fill="#334155">潜变量仍逐 token 全量缓存，</text>
+      <text x="404" y="146" font-size="10.5" fill="#334155">读取只取 top-k（k=2048）</text>
+      <text x="404" y="170" font-size="10.5" fill="#b14a4a" font-weight="bold">不省显存！indexer 仍 O(L²)，</text>
+      <text x="404" y="186" font-size="10.5" fill="#b14a4a" font-weight="bold">省的是主注意力计算 O(Lk)</text>
+      <text x="404" y="206" font-size="9.5" fill="#94a3b8">存储行沿用 MLA 的 576 维</text>
+
+      {/* 左下：固定状态 + 全读（无此组合） */}
+      <rect x="70" y="232" width="252" height="104" rx="10" fill="#f4f6f8" stroke="#cbd5e1" stroke-dasharray="5,4"></rect>
+      <text x="196" y="278" font-size="11.5" fill="#94a3b8" text-anchor="middle" font-weight="bold">无此组合</text>
+      <text x="196" y="298" font-size="10" fill="#94a3b8" text-anchor="middle">状态既然固定，就不存在"全量逐 token 读"</text>
+      <text x="196" y="316" font-size="10" fill="#94a3b8" text-anchor="middle">两个手柄不能任意搭配</text>
+
+      {/* 右下：固定状态 + 状态读出 */}
+      <rect x="390" y="232" width="222" height="104" rx="10" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"></rect>
+      <text x="404" y="254" font-size="11.5" font-weight="bold" fill="#0a7a50">④ 固定状态：GDN / KDA</text>
+      <text x="404" y="274" font-size="10.5" fill="#334155">状态大小 O(1) 于序列长度，qᵀS 读出</text>
+      <text x="404" y="294" font-size="10" fill="#b14a4a">围栏：状态按请求×层占页、APC 下退化且</text>
+      <text x="404" y="310" font-size="10" fill="#b14a4a">标 experimental；混合模型精确层仍逐 token</text>
+      <text x="404" y="328" font-size="9.5" fill="#94a3b8">旧信息被覆盖，无法精确定位历史</text>
+
+      <text x="320" y="362" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：①②③ 都逐 token 占显存（③ 只省读取），只有 ④ 换掉了存储本身——选型先问瓶颈是容量还是读取
+      </text>
+      <text x="320" y="382" font-size="9.5" fill="#94a3b8" text-anchor="middle">机制细节：MLA 见本文第 4–5 节，GDN/KDA 见《线性注意力为何回归》，DSA 见注意力机制演进总论</text>
+    </g>
+  </svg>
+</figure>

@@ -1,0 +1,72 @@
+---
+// 权重吸收前后路径对比：推理期结合律预合并，K/V 从不还原；RoPE 位置支路是唯一例外
+---
+<figure>
+  <svg viewBox="0 0 640 360" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="ab-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0085a1"></path>
+      </marker>
+      <marker id="ab-red" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#b14a4a"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">权重吸收（absorption）：把上投影并进相邻矩阵，推理路径上 K、V 从不落地</text>
+
+      {/* 左面板：吸收前 */}
+      <rect x="24" y="44" width="288" height="248" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <text x="168" y="68" font-size="12.5" font-weight="bold" fill="#475569" text-anchor="middle">吸收前（朴素推理路径）</text>
+      <rect x="48" y="86" width="70" height="34" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="83" y="107" font-size="11" font-weight="bold" fill="#0a5f78" text-anchor="middle">c^KV</text>
+      <line x1="118" y1="98" x2="146" y2="98" stroke="#0085a1" stroke-width="1.8" marker-end="url(#ab-ar)"></line>
+      <rect x="148" y="82" width="62" height="30" rx="6" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      <text x="179" y="101" font-size="10.5" fill="#475569" text-anchor="middle">W^UK</text>
+      <line x1="210" y1="98" x2="238" y2="98" stroke="#0085a1" stroke-width="1.8" marker-end="url(#ab-ar)"></line>
+      <rect x="240" y="84" width="54" height="28" rx="6" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="267" y="102" font-size="11" font-weight="bold" fill="#b14a4a" text-anchor="middle">K 落地</text>
+
+      <rect x="148" y="132" width="62" height="30" rx="6" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      <text x="179" y="151" font-size="10.5" fill="#475569" text-anchor="middle">W^UV</text>
+      <line x1="118" y1="148" x2="146" y2="148" stroke="#0085a1" stroke-width="1.8" marker-end="url(#ab-ar)"></line>
+      <line x1="210" y1="148" x2="238" y2="148" stroke="#0085a1" stroke-width="1.8" marker-end="url(#ab-ar)"></line>
+      <rect x="240" y="134" width="54" height="28" rx="6" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="267" y="152" font-size="11" font-weight="bold" fill="#b14a4a" text-anchor="middle">V 落地</text>
+      <line x1="83" y1="120" x2="83" y2="148" stroke="#0085a1" stroke-width="1.6" stroke-dasharray="3,3"></line>
+      <line x1="83" y1="148" x2="118" y2="148" stroke="#0085a1" stroke-width="1.6" stroke-dasharray="3,3"></line>
+
+      <rect x="148" y="186" width="100" height="34" rx="7" fill="#eef2ff" stroke="#7c9cf0"></rect>
+      <text x="198" y="207" font-size="11" font-weight="bold" fill="#4255c4" text-anchor="middle">Attn（读 K、V）</text>
+      <line x1="267" y1="112" x2="222" y2="184" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#ab-ar)"></line>
+      <line x1="267" y1="162" x2="222" y2="188" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#ab-ar)"></line>
+      <text x="168" y="252" font-size="10.5" fill="#b14a4a" text-anchor="middle">每个 query 都要先还原 K/V，中间结果往返 HBM</text>
+      <text x="168" y="272" font-size="10.5" fill="#64748b" text-anchor="middle">qᵀ(W^UK·c)：两道矩阵乘法分开算</text>
+
+      {/* 右面板：吸收后 */}
+      <rect x="328" y="44" width="288" height="248" rx="12" fill="#ffffff" stroke="#0f9d68" stroke-width="1.4"></rect>
+      <text x="472" y="68" font-size="12.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">吸收后（推理预合并，结合律）</text>
+      <rect x="352" y="86" width="70" height="34" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="387" y="107" font-size="11" font-weight="bold" fill="#0a5f78" text-anchor="middle">c^KV</text>
+      <line x1="422" y1="103" x2="466" y2="103" stroke="#0f9d68" stroke-width="1.8" marker-end="url(#ab-ar)"></line>
+      <rect x="468" y="84" width="124" height="38" rx="7" fill="#e4f5ec" stroke="#0f9d68"></rect>
+      <text x="530" y="100" font-size="10.5" font-weight="bold" fill="#0a7a50" text-anchor="middle">注意力直接对 c 计算</text>
+      <text x="530" y="115" font-size="9.5" fill="#0a7a50" text-anchor="middle">K/V 从不还原、不落地</text>
+      <text x="472" y="152" font-size="10.5" fill="#334155" text-anchor="middle">W^UK 预并进 Q 侧有效投影（W^UQ·W^UK）</text>
+      <text x="472" y="170" font-size="10.5" fill="#334155" text-anchor="middle">W^UV 预并进输出投影 W^O</text>
+      <rect x="430" y="186" width="100" height="34" rx="7" fill="#eef2ff" stroke="#7c9cf0"></rect>
+      <text x="480" y="207" font-size="11" font-weight="bold" fill="#4255c4" text-anchor="middle">Attn</text>
+      <line x1="530" y1="122" x2="500" y2="184" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#ab-ar)"></line>
+      <text x="472" y="252" font-size="10.5" fill="#0a7a50" text-anchor="middle">qᵀ(Wc) = (Wᵀq)ᵀc：换个结合顺序，省掉中间张量</text>
+      <text x="472" y="272" font-size="10.5" fill="#64748b" text-anchor="middle">仅推理期成立；训练要为每个矩阵单独收梯度，不能合并</text>
+
+      {/* RoPE 例外红虚线 */}
+      <line x1="40" y1="310" x2="600" y2="310" stroke="#b14a4a" stroke-width="1.6" stroke-dasharray="6,4" marker-end="url(#ab-red)"></line>
+      <text x="320" y="332" font-size="11" fill="#b14a4a" text-anchor="middle" font-weight="bold">
+        唯一例外——解耦 RoPE 支路（64 维 k^R）：旋转矩阵随位置而变，没有一个固定矩阵能替它合并，必须单独缓存
+      </text>
+      <text x="320" y="352" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：能提前合并的是不变的矩阵；RoPE 随位置而变，这正是 MLA 把内容与位置拆成两条支路的原因
+      </text>
+    </g>
+  </svg>
+</figure>

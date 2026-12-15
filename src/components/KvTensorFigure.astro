@@ -1,0 +1,44 @@
+---
+// 第一代 MHA/MQA/GQA 的缓存张量：只压 n_kv 一个轴，L 与 d_h 不动（会计视角）
+// 与总论 AttnShareFigure 的头共享拓扑视角分工：本图只画缓存张量与字节
+---
+<figure>
+  <svg viewBox="0 0 640 340" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">三代机制只压缩缓存张量的 n_kv 轴：层数 L、头维度 d_h 一动不动</text>
+
+      {[
+        { cx: 118, title: 'MHA', nkv: 8, note: 'n_kv = 32（示意 8 格）', bytes: '512 KiB/token', fill: '#eef2ff', bd: '#7c9cf0', tc: '#4255c4' },
+        { cx: 320, title: 'GQA', nkv: 4, note: 'n_kv = 8（分组共享）', bytes: '128 KiB/token', fill: '#f0fbf5', bd: '#3ec6a0', tc: '#159070' },
+        { cx: 522, title: 'MQA', nkv: 1, note: 'n_kv = 1（全共享）', bytes: '16 KiB/token', fill: '#fdf3ec', bd: '#e6a23c', tc: '#b97a1f' },
+      ].map((m) => (
+        <g>
+          <rect x={m.cx - 92} y="46" width="184" height="226" rx="12" fill="#ffffff" stroke={m.bd} stroke-width="1.5"></rect>
+          <text x={m.cx} y="70" font-size="12.5" font-weight="bold" fill="#1f2937" text-anchor="middle">{m.title}</text>
+
+          {/* 缓存张量：L 层（行）× n_kv 组（列），每格代表一层里一个 KV 头的缓存 */}
+          {[0, 1, 2, 3].map((r) => (
+            Array.from({ length: m.nkv }).map((_, c) => (
+              <rect x={m.cx - 70 + c * (140 / Math.max(m.nkv, 4))} y={86 + r * 26}
+                width={140 / Math.max(m.nkv, 4) - 3} height="20" rx="3"
+                fill={m.fill} stroke={m.bd} stroke-width="1"></rect>
+            ))
+          ))}
+          <text x={m.cx - 76} y="100" font-size="9.5" fill="#94a3b8" text-anchor="end">L 层 ↓</text>
+
+          <text x={m.cx} y="204" font-size="10.5" fill="#64748b" text-anchor="middle">{m.note}</text>
+          <text x={m.cx} y="224" font-size="10.5" fill="#64748b" text-anchor="middle">d_h = 128、fp16 全程不变</text>
+          <rect x={m.cx - 70} y="236" width="140" height="26" rx="6" fill={m.fill} stroke={m.bd}></rect>
+          <text x={m.cx} y="253" font-size="11" font-weight="bold" fill={m.tc} text-anchor="middle">{m.bytes}</text>
+        </g>
+      ))}
+
+      <text x="320" y="298" font-size="11" fill="#5b7a86" text-anchor="middle">
+        字节账：每 token KV = 2（K/V）× L × n_kv × d_h × 精度字节；n_kv 缩小几倍，缓存同比缩小
+      </text>
+      <text x="320" y="320" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：头共享改的是缓存张量的一个轴，不动物理布局规则——所以分页引擎换模型无需改调度
+      </text>
+    </g>
+  </svg>
+</figure>

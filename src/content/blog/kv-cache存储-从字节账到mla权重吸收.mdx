@@ -1,0 +1,294 @@
+---
+title: "KV Cache 存储专题：一条序列占多少显存"
+subtitle: "从每 token 字节账到 MLA 权重吸收：MHA/GQA/MLA、DSA 稀疏读与 GDN 固定状态的存储边界"
+date: 2026-12-15
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "大模型"
+  - "KV Cache"
+  - "MLA"
+  - "GQA"
+  - "DeepSeek"
+  - "vLLM"
+---
+
+import Expand from "../../components/Expand.astro";
+import KvStackFigure from "../../components/KvStackFigure.astro";
+import KvTensorFigure from "../../components/KvTensorFigure.astro";
+import MlaDimFlowFigure from "../../components/MlaDimFlowFigure.astro";
+import AbsorbPathFigure from "../../components/AbsorbPathFigure.astro";
+import StorageMorphFigure from "../../components/StorageMorphFigure.astro";
+
+[《注意力机制演进》](/blog/注意力机制演进-从mha到gqa与mla/)两次挂账的「KV 存储专题」就是本文。上游文章回答了注意力机制沿哪三条主线演进，本文只盯住一个工程问题：**一条序列在显存里到底占多少、这些字节以什么形态存放**。机制本身（MHA/GQA/MLA 怎么算）只做一句话 recap 并回链，不重复推导；建议先读[《一次推理的旅程》](/blog/一次推理的旅程-prefill与decode/)了解 Prefill/Decode 与屋顶图。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **KV head（$n_{kv}$）**：缓存张量里有多少组独立的 K/V，MHA 等于 Q 头数、MQA 等于 1、GQA 在中间。
+- **head_dim（$d_h$）**：每个头向量的长度，Llama 系为 128。
+- **低秩**：一份数据中真正独立的信息行数很少；冗余多即有效秩低。
+- **潜变量**：把高维隐藏状态压缩后得到的低维向量，MLA 缓存的就是它。
+- **权重吸收（absorption）**：利用矩阵结合律把相邻的固定矩阵离线预合并，运行时少算一次投影。
+- **解耦 RoPE（Decoupled RoPE）**：内容走低秩压缩支路、位置信息走单独的小维度支路，两部分拆开。
+
+</Expand>
+
+## 1. 钩子：权重是房租，KV 是随人头涨的餐费
+
+本节回答：为什么并发容量总是被 KV Cache 限死。
+
+先把账摊在明面上。以 Llama-2-7B 的 MHA 配置、fp16（每数 2 字节）为例，每来一个 token，每层每头都要存 K 和 V 两份：
+
+$$
+\text{每 token KV}=2\ (\text{K/V})\times 32\ \text{层}\times 32\ \text{头}\times 128\times 2\ \text{B}=524{,}288\ \text{B}=512\ \text{KiB}
+$$
+
+读者可以自己把后面的乘法按完：每条 4096 token 的序列占 $512\ \text{KiB}\times 4096=2\ \text{GiB}$；100 条并发就是 **200 GiB**。作为对照，70 亿参数的 fp16 权重只有 $7\times10^9\times 2\ \text{B}\approx 13.04\ \text{GiB}$。
+
+这笔思想实验的五个假设要写明：Llama-2-7B 的 **MHA 基线**、fp16、每条 4096 token、100 并发、TP=1 的单池口径。而且 512 KiB 是最坏基线——现代 7B 普遍是 GQA，同口径每 token 只有 128 KiB，百并发场景是 50 GiB。本文第 3、4 节负责解释这笔账是怎么被一步步砍下来的。多卡/TP 下「房租」也会随房间数分摊：TP=$n$ 时每卡 KV 近似除以 $n$，本文数字均为 TP=1 口径。
+
+<KvStackFigure />
+
+*图 1：权重一次性付清、不随并发涨；KV 是每条序列都要交的可变成本。柱高为示意比例，非实测。*
+
+真实单卡上更不能把整卡显存都分给 KV。vLLM 的 KV 区是一道**减法的余数**（0.21 本地源码口径）：
+
+$$
+\text{可用 KV}=\text{总量}\times 0.92-\text{权重}-\text{峰值激活（profile 实测）}-\text{non-torch 内存}-\text{CUDA graph 估算}-150\ \text{MiB 冗余}
+$$
+
+80 GB 的卡按 0.92 额度（`gpu_memory_utilization` 默认 0.92）起算，扣掉权重、激活与 graph 后，KV 实际只剩 45–50 GiB 量级——精确数字看启动日志的 `Available KV cache memory`。并发序列数不是独立配置项，而是块池容量的派生结果：
+
+$$
+\text{并发序列数}\approx \frac{\text{KV 预算显存}}{\text{每 token 字节}\times\text{序列长度}}
+$$
+
+另有 `max_num_seqs=128` 的硬闸门（0.21 默认）与 full-ISL 准入门（full-ISL：所有请求同时打满最大输入长度的压测条件）。容量规划一共四个阀门：`gpu_memory_utilization`、`max_model_len`、`max_num_seqs`，以及驱动 profile 峰值激活的 `max_num_batched_tokens`（默认 2048）；也可用 `kv_cache_memory_bytes` 手动指定 KV 字节、绕过利用率估算。池如何测量与碎片问题见 [PagedAttention 专文](/blog/pagedattention-给kv-cache装上虚拟内存/)。
+
+## 2. KV 张量：每个 token 到底存了什么
+
+本节回答：缓存张量的形状，以及 prefill/decode 各自怎么写它。
+
+先看具体东西再抽象：Llama-3-8B 每来一个 token，每层存 8 组、每组 128 个数的 K，和同样一份 V。抽象成张量形状，每层每份是 $[n_{kv}, d_h]$，整模型再叠层数 $L$，K、V 各一份，即 $[L, n_{kv}, d_h]\times 2$。prefill 阶段一次把整段提示词的 KV 写满，decode 阶段每蹦一个词追加一行——这个三角形追加过程[《一次推理的旅程》](/blog/一次推理的旅程-prefill与decode/)画过，本文不重画。
+
+三个站内已确立的锚点这里只做 recap，完整代入过程见对应文章：
+
+| 模型 | 结构 | 每 token KV（fp16/bf16，均 2 字节） | 代入过程出处 |
+| --- | --- | --- | --- |
+| Llama-2-7B | MHA，32 头 | 512 KiB | [旅程文](/blog/一次推理的旅程-prefill与decode/)、[PagedAttention](/blog/pagedattention-给kv-cache装上虚拟内存/) |
+| Llama-3-8B | GQA，8 组 | 128 KiB | 同上 |
+| Llama-2-70B 级 | GQA，80 层 8 组 | 320 KiB | 本文首次完整代入：$2\times80\times8\times128\times2=327{,}680\ \text{B}$ |
+
+<Expand title="单位换算与 TP 口径">
+
+B → KiB → GiB 按 $2^{10}$、$2^{30}$ 换算，全站统一用 KiB/GiB 二进制前缀，不与十进制 GB 混用。表中公式仅适用 MHA/GQA 这类 K、V 各存一份的结构；MLA 的缓存公式不同（第 4 节），不能套 ×2。张量并行了几张卡时，TP=$n$ 则每卡承载的 KV 近似除以 $n$，做容量规划必须先声明并行度。
+
+</Expand>
+
+## 3. 第一代：MHA/MQA/GQA 只压 $n_{kv}$ 一个轴
+
+本节回答：头共享改的是缓存张量的哪个维度。
+
+一句话钉死：**三代机制改的都是缓存张量的 $n_{kv}$ 这一个轴，层数 $L$ 和头维度 $d_h$ 一动不动**。头之间怎么共享 Q 的拓扑关系，总论的 AttnShareFigure 已画过；本文只承担存储后果——$n_{kv}$ 缩小几倍，每 token 字节同比缩小，而物理布局规则不变，所以分页引擎换模型无需改调度。
+
+<KvTensorFigure />
+
+*图 2：缓存张量的会计视图。MHA→GQA→MQA 只缩短 n_kv 轴，L 与 d_h 不变；图中格数为示意。*
+
+比如 Llama-3-8B 把 32 个 Q 头分给 8 组 KV，$n_{kv}$ 从 32 降到 8，每 token KV 就从 512 KiB 量级降到 128 KiB，精度损失通常在数个百分点以内。MQA 走到极端（$n_{kv}=1$），缓存最小但训练稳定性有顾虑，工程主流因此停在 GQA。
+
+## 4. 第二代 MLA：存食材、不存成品
+
+本节回答：低秩压缩为什么可行，以及 MLA 每层每 token 到底缓存哪几个数。
+
+**先讲个餐厅的比喻。** 一家餐厅菜单有 100 道菜，后厨只备 20 种半成品食材；100 道菜都是这 20 种食材按固定配方组合出来的。于是不用冷藏 100 道成品，存 20 种食材、点单时按配方复原即可。
+
+比喻有明确的失灵边界，独立说清：它只在「菜单固定、配方提前定好」时成立。MLA 的配方是训练学出来的，只对训练分布内的数据有效；它不是 gzip/JPEG 那种对任意数据成立的通用压缩，喂一个随机向量必丢信息。JPEG 是事后有损压缩，MLA 是端到端联合训练、让压缩误差在训练中被主动补偿，两者不是一回事。
+
+下面是规范定义。所有注意力头的 K、V 都是同一个隐藏状态 $h$ 的线性投影，彼此共享大量冗余；用一个 $d_c\ll d$ 的潜向量承载全部有效信息，就是低秩压缩。DeepSeek-V2 论文给过一句话的机制级证据：同等效果下 MLA 约等于「只有 2.25 个组的 GQA」（论文 §2.1.4），说明冗余度确实高到可以大幅压缩。
+
+具体到缓存内容。隐藏状态经下投影得到潜变量 $c_t^{KV}=W^{DKV}h_t$（$d_c=512$）；位置信息不能压进潜变量，由一条独立支路产生 64 维的 $k_t^R$ 并施加 RoPE。**推理时落盘的只有这两项，合计 576 维**：
+
+<MlaDimFlowFigure />
+
+*图 3：MLA 双支路会计视图（DeepSeek-V2/V3 口径）。查询侧的 c^Q 不进 KV Cache；落盘的是 512 维潜变量加 64 维位置支路。*
+
+注意通用公式里的 ×2 在这里消失了：K、V 由同一份 $c_t^{KV}$ 用时再上投影恢复，物理上只存一份；64 维位置支路只有一个共享 key、没有对应的 V（RoPE query 现场算）。所以每 token 每层是 $576\times2=1152$ 字节，**没有 K/V 双份**。整模型锚点：DeepSeek-V2（60 层）约 67.5 KiB/token，DeepSeek-V3（61 层）约 68.6 KiB/token。
+
+两代配置写在一张表里，避免张冠李戴：
+
+| 项 | DeepSeek-V2（论文 §3.1.2） | DeepSeek-V3（论文 §4.2） |
+| --- | --- | --- |
+| Transformer 层数 | 60 | 61 |
+| hidden 维度 | 5120 | 7168 |
+| 注意力头数 / head_dim | 128 / 128 | 128 / 128 |
+| KV 压缩 $d_c$（kv_lora_rank） | 512 | 512 |
+| query 压缩（q_lora_rank） | **1536（V2 就有）** | 1536（沿用 V2） |
+| 解耦 RoPE 每头维度 | 64 | 64 |
+| 每 token 缓存维度 | 512+64=576 | 576（MLA 维度无变化） |
+
+<Expand title="查询侧压缩与 FP8 自定义布局（工程细节）">
+
+**W^DQ 与 W^DKV 是两件事。** 查询侧也做了低秩压缩（$c_t^Q=W^{DQ}h_t$，1536 维），但 V2 论文明确说它 "even if it cannot reduce the KV cache"——query 本来就不进 KV Cache，它省的是训练激活内存（V3 论文措辞为 "reduce the activation memory during training"）。图 3 中它被画在落盘边界之外。
+
+**FP8 KV 不是简单除以 2。** vLLM 0.21 的 `fp8_ds_mla` 自定义布局里，V3.2 每层每 token 是 656 字节：512 字节 fp8 NoPE 潜变量 + 16 字节 fp32 block scale + 128 字节保持 bf16 的 RoPE 支路（本地 `MLAAttentionSpec.real_page_size_bytes`）；DeepSeek-V4 改为 448 NoPE + 128 RoPE + 8 scale = 584 字节，compress_ratio 可达 4。这些是版本强相关数字，引用时带模型版本。
+
+</Expand>
+
+## 5. 权重吸收：把两道工序拼成一台机器
+
+本节回答：既然用时还要上投影恢复 K/V，为什么推理时其实根本不恢复。
+
+**先讲工厂的比喻。** 流水线上 B 机的半成品只送给 A 机，两道工序都固定不动，工程师干脆把两台机拼成一台，半成品不再落地、中间仓库取消。
+
+比喻的围栏独立说明：前提是推理期机器不再调整。训练时每台机要单独更新参数、回传梯度，不能合并；中间产物若还有别的消费者，也不能合并。
+
+规范定义只需要一行矩阵结合律。注意力要算 $q^\top(Wc)$，结合律允许换结合顺序：
+
+$$
+q^\top(Wc)=(W^\top q)^\top c
+$$
+
+于是上投影 $W$ 可以离线并进相邻的投影矩阵，注意力直接对缓存的潜变量 $c$ 计算，K、V 从不还原。这就是**权重吸收**。DeepSeek-V2 论文里有两套记号：正文 prose 写「$W^{UK}$ 吸收进 $W^Q$」，附录公式写「吸收进 $W^{UQ}$」——因为 query 自身有低秩压缩 $W^{DQ}$，合并点实际落在它的上投影 $W^{UQ}$ 上，prose 里简称为 $W^Q$；$W^{UV}$ 则吸收进输出投影 $W^O$。
+
+<AbsorbPathFigure />
+
+*图 4：吸收前后的推理路径。右面板里 K/V 从不还原；红色虚线标出的 RoPE 支路是唯一例外。*
+
+训练与推理的路径差异要在正文说清：训练保留完整显式路径，因为每个矩阵要独立收梯度；吸收是推理期的代数精确改写，浮点误差内输出不变。vLLM 里还分两条工程路径：prefill 走 compute-friendly 的 MHA 模式、即时上投影解压并按固定 workspace 分块（MCC）；decode 走 data-movement-friendly 的 MQA 模式，吸收后的权重在 `process_weights_after_loading` 阶段物化（还可被量化成 FP8/MXFP4）；稀疏 MLA 实现仅支持 MQA 模式的前向。
+
+**RoPE 为什么是唯一例外。** 先用比喻：能合并的是固定配方；RoPE 像位置章，第 1 个 token 转一个角度、第 1000 个 token 转 1000 倍角度，每个位置盖的章都不同。围栏要讲准：单次旋转本身仍是线性矩阵，不成立的是「用同一个固定矩阵替所有位置完成合并」；而且若先旋转再压缩，角度结构还会被低秩投影破坏。V2 论文的因果三要素是：位置相关的 RoPE 矩阵会夹在 $W^Q$ 与 $W^{UK}$ 之间，矩阵乘法不满足交换律，强行压缩就必须在推理时重算全部前缀 token 的 key。MLA 因此把内容支路（可吸收）与位置支路（64 维 $k^R$，单独缓存）拆开，即解耦 RoPE。
+
+最后钉死「不改变结果」的两层含义，避免与总论的表述冲突：权重吸收是结合律下的**代数精确改写**；低秩结构本身是**训练内建的架构**、不是运行时对已训 MHA 的近似，V2 论文报告其效果甚至优于同规模 MHA。总论说的「数学等价」在本文细化为这两层。
+
+## 6. 四种存储形态：压存储与挑读取是两个手柄
+
+本节回答：DSA、GDN 这些新机制到底还存不存 KV。先把「存储形态」和「读取/计算形态」拆成两列，否则极易把省读取误传成省显存。
+
+<StorageMorphFigure />
+
+*图 5：存储轴 × 读取轴的四格落位。①②③ 都逐 token 占显存，只有 ④ 换掉了存储本身。*
+
+1. **完整逐 token（MHA/GQA）**：存全部 K、V，读取 $O(n)$，随上下文线性增长。
+2. **潜变量逐 token（MLA）**：仍逐 token 存，但每项压成 576 维，读取仍是全读。
+3. **全量存、挑着读（DSA/QSA）**：以 DSA 为例，全部压缩潜变量仍逐 token 写进分页 KV（存储行沿用 MLA 的 576 维，DSA 论文本身不改变存储、全文未重新定义该维度），lightning indexer 对全量历史打分（这一步复杂度仍为 $O(L^2)$），主注意力只取 token 级 top-k（$k=2048$，论文与 vLLM 源码 `NUM_TOPK_TOKENS` 双证）、复杂度降到 $O(Lk)$。**它不省显存，省的是计算与读取**；工程上实例化在 MLA 的 MQA 模式上（训练/prefill 用 MHA 模式）。
+4. **固定状态（GDN/KDA）**：不存逐 token KV，每层维护一个与序列长度无关的状态矩阵，decode 时用 $q^\top S$ 读出，随序列长度 $O(1)$。机制细节（门控、delta 规则、草稿纸比喻）见 [《线性注意力为何回归》](/blog/线性注意力为何回归-gated-deltanet/)，本文只给存储围栏。
+
+第 4 类有四条围栏，少讲一条都会误导容量规划：
+
+- 状态不是免费的：即使最短序列，每个 GDN 层每请求也要占一个状态页（temporal state 加 conv state，形如 $(32,128,128)$ fp32 约 2 MiB/层），并发 100 就乘 100；
+- $O(1)$ 仅在 `mamba_cache_mode="none"` 成立；vLLM V1 默认开启前缀缓存时会自动切到 all/align 模式，all 模式内存随 `max_model_len` 线性重新增长，引擎明确打印 "Its support for Mamba layers is experimental"（`vllm/model_executor/models/config.py:390`）；
+- 真实模型全是混合栈：GDN/KDA 层之外的 GQA/MLA 层仍逐 token 存 KV，不存在「整模型无 KV」；
+- 混合 KV 管理器强制统一页大小，状态过大时靠 padding 对齐，注意力侧 block size 可能被撑大。
+
+KDA（Kimi Delta Attention）的出处是 [Kimi Linear 技术报告（arXiv:2510.26692）](https://arxiv.org/abs/2510.26692)，与 GDN 论文（2412.06464）是两份文献，不要把 KDA 缩写挂到 GDN 论文名下。
+
+## 7. 引擎侧：张量以什么粒度落显存
+
+本节只做指针，每条机制的完整推导在对应专文，本文不重讲。
+
+- **分页块**：vLLM 0.21 的 `DEFAULT_BLOCK_SIZE=16`，但这个 16 是 **NVIDIA CUDA + 标准注意力**口径；MLA 后端有硬约束（FLASHMLA 要求 64、CUTLASS_MLA 要求 128、FlashInfer MLA 为 32/64），HPU 默认 128，SGLang 的 page_size 为 1；XPU 上含 GDN 层时 block 会被对齐到 64 的倍数（无 GDN 层仍是 16）。分页机制、块表与尾块碎片见 [PagedAttention](/blog/pagedattention-给kv-cache装上虚拟内存/)；注意 V1 现状是 FlashAttention/FlashInfer 的 paged 内核、引用计数加 append-only、无 COW、抢占仅 recompute，论文里的自研 kernel 与 V0 机制是历史。
+- **FP8 KV**：配置字段 `cache_dtype`（CLI 仍叫 `--kv-cache-dtype`）默认 `auto`、跟随模型 dtype，即默认不开 FP8；例外是 DeepSeek-V3.2 模型级默认 FP8 KV。硬件上 A100 没有 FP8 张量核，FP8 KV 不是可选项（需 Ada/Hopper/Blackwell 或 MI300）。
+
+<Expand title="FP8 KV 的精度代价与 dtype 全景">
+
+vLLM 官方博客（2026-04，Hopper + FA3、128k NIAH、Llama-3.3-70B 等条件）记录：修复两级累加前 NIAH 得分从 91% 掉到 13%，修复后回到 89%；MRCR 长上下文 AUC 恢复到 97–98%。四类场景不建议开：短上下文（约 7k 以内）、head_dim=256 的 prefill 敏感负载、未校准掉破 95% 的模型、小型滑动窗口层（可用 `--kv-cache-dtype-skip-layers` 做混合精度）。0.21 的 dtype 全景包括 fp8_inc、fp8_ds_mla、turboquant 系列、nvfp4、fp8_per_token_head 等；裸 int8 已不是合法值，旧的 `calculate_kv_scales` 已弃用（仅打 warning），校准走 llm-compressor 路线。格式细节见[大模型量化](/blog/大模型量化-用更少的显存跑更大的模型/)。
+
+</Expand>
+
+- **前缀缓存（APC）**：V1 默认开启，只缓存写满的整块、末 token 必重算、只利 TTFT 不利 decode；机制与调度细节见调度系列第 5、8 篇（APC 缩写的定义性出处是第 8 篇）。
+
+最后补一句双瓶颈：**容量决定能并发多少，带宽决定 decode 多慢**——前者是本文的字节账，后者的屋顶图在[《一次推理的旅程》](/blog/一次推理的旅程-prefill与decode/)。
+
+## 8. 收束：四个手柄的决策问题链
+
+选型先按公式算出每 token 字节，再判断瓶颈是容量（并发数）还是带宽（decode 延迟），然后选手柄：
+
+1. **换结构**（GQA/MLA）：训练期就定死的架构决策，不是运行时旋钮——运维无法把一个 GQA 模型「切成」MLA，能做的是模型选择。2026 年 GQA 仍是主流默认（Llama、Mistral、Qwen 主线、Gemma、GPT-OSS、GLM-4.x、Kimi K2），内核与硬件覆盖最广；MLA 生态以国产路线为主（DeepSeek V2–V4、Kimi Linear、LongCat、OpenPangu、Bailing、GLM lite 等），工程代价是后端矩阵碎片化、block size 约束、FP8 自定义布局与吸收权重的加载期物化。
+2. **换读取**（DSA/QSA）：用近似换长序列，不省显存，indexer 还有额外 $O(L^2)$ 成本。
+3. **换状态**（GDN/KDA）：显存不随长度增长，但牺牲精确定位、前缀缓存仍标 experimental，且必须混合精确/稀疏层兜底。
+4. **引擎层**（分页、APC、FP8 KV）：不改模型，任何架构都能叠加。
+
+跨模型比较字节数时记得标注混淆变量：DeepSeek-V3 的 68.6 KiB/token 与 Llama-3-70B 的 320 KiB/token 层数、head_dim 都不同，只供量级参考；而且 MLA 把成本从 KV 搬运转移到了 decode 的吸收计算与 prefill 的即时解压上，不是无代价的午餐。
+
+---
+
+## 自测（答案点击展开）
+
+**Q1. 用 576 维口径分别算 DeepSeek-V2（60 层）与 V3（61 层）每 token 的 KV 字节数。**
+
+<Expand title="查看答案">
+
+每层每 token $576\times2=1152$ B（无 ×2：潜变量 K/V 共享单份、RoPE 支路仅 K）。V2：$1152\times60=69{,}120\ \text{B}=67.5\ \text{KiB}$；V3：$1152\times61=70{,}272\ \text{B}=68.625\ \text{KiB}\approx 68.6\ \text{KiB}$。
+
+</Expand>
+
+**Q2. 训练时能不能做权重吸收？为什么？**
+
+<Expand title="查看答案">
+
+不能。吸收把相邻矩阵预合并成一个，训练时每个矩阵要独立接收梯度、单独更新，合并后梯度无法拆分；推理期权重固定、且中间结果没有别的消费者，结合律改写才成立。vLLM 的吸收权重也是在加载后处理阶段物化的。
+
+</Expand>
+
+**Q3（高频误解）. R1 是 MoE 模型，它的 KV Cache 是不是天然更小？**
+
+<Expand title="查看答案">
+
+不是。MoE 改的是 FFN/专家层的权重读取（每 token 只激活 top-k 专家），注意力层不变，没有为 MoE 定义特殊的 KVCacheSpec，KV 字节与同构 dense 注意力模型一致。决定 KV 大小的是注意力结构（MHA/GQA/MLA）、层数与头维度。详见调度系列第 7 篇。
+
+</Expand>
+
+**Q4. MLA 为什么要把 RoPE 拆成单独支路？整体压进潜变量会怎样？**
+
+<Expand title="查看答案">
+
+RoPE 是随位置变化的旋转矩阵，若压进潜变量，它会夹在 $W^Q$ 与 $W^{UK}$ 之间；矩阵乘法不可交换，$W^{UK}$ 就无法吸收进 Q 侧投影，推理时必须为每个前缀 token 重算 key，压缩收益被重算吃光。拆出 64 维位置支路单独缓存 $k^R$ 后，内容支路保持可吸收、位置感知也不丢。
+
+</Expand>
+
+**Q5. DSA 把主注意力降到 O(Lk)，为什么说它不省显存？**
+
+<Expand title="查看答案">
+
+DSA 改变的是读取：全部潜变量仍逐 token 写进分页 KV（沿用 MLA 的 576 维），只是查询时由 indexer 打分、取 top-2048 个条目。indexer 还要对全量历史打分（$O(L^2)$）并占独立工作区。省显存要靠改变存储形态（MLA 压缩或 GDN 固定状态），稀疏读取省的是计算与读取带宽。
+
+</Expand>
+
+**Q6（加分）.「GDN 模型零 KV 开销」这句话错在哪？**
+
+<Expand title="查看答案">
+
+三处错误：① 状态本身按请求×层占页（如 fp32 的 (32,128,128) 约 2 MiB/层），并发要乘倍数；② $O(1)$ 仅 none 缓存模式成立，APC 默认开启时引擎自动切 all/align，内存重新随最大长度增长，且 Mamba 支持被标为 experimental；③ 真实模型是混合栈，GDN 层之外的精确/稀疏层仍逐 token 存 KV，加上混合管理器的页对齐 padding，整体并非零开销。
+
+</Expand>
+
+---
+
+## 参考资料
+
+**论文**
+
+1. Shazeer, *Fast Transformer Decoding: One Write-Head is All You Need*（MQA）, 2019. [arXiv:1911.02150](https://arxiv.org/abs/1911.02150)
+2. Ainslie et al., *GQA: Training Generalized Multi-Query Transformer Models*, 2023. [arXiv:2305.13245](https://arxiv.org/abs/2305.13245)
+3. DeepSeek-AI, *DeepSeek-V2: Strong, Economical, and Efficient Mixture-of-Experts Language Models*（MLA）, 2024. [arXiv:2405.04434](https://arxiv.org/abs/2405.04434)
+4. DeepSeek-AI, *DeepSeek-V3 Technical Report*, 2024. [arXiv:2412.19437](https://arxiv.org/abs/2412.19437)
+5. DeepSeek-AI, *DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models*（DSA 见 §2.1）, 2025. [arXiv:2512.02556](https://arxiv.org/abs/2512.02556)
+6. Yang et al., *Gated Delta Networks: Improving Mamba2 with Delta Rule*（GDN）, ICLR 2025. [arXiv:2412.06464](https://arxiv.org/abs/2412.06464)
+7. Kimi Team, *Kimi Linear: An Expressive, Efficient Attention Architecture*（KDA）, 2025. [arXiv:2510.26692](https://arxiv.org/abs/2510.26692)
+8. Su et al., *RoFormer: Enhanced Transformer with Rotary Position Embedding*（RoPE）, 2021. [arXiv:2104.09864](https://arxiv.org/abs/2104.09864)
+9. Kwon et al., *Efficient Memory Management for Large Language Model Serving with PagedAttention*, SOSP'23. [arXiv:2309.06180](https://arxiv.org/abs/2309.06180)
+
+**官方文档与源码**
+
+- vLLM 0.21 本地源码：`vllm/config/cache.py`、`vllm/config/scheduler.py`、`vllm/v1/kv_cache_interface.py`、`vllm/model_executor/models/config.py`、`vllm/platforms/{cuda,xpu}.py`。
+- vLLM 官方博客 *The State of FP8 KV-Cache and Attention Quantization*（2026-04，精度数字出处）；注意力后端设计文档（版本快照，以官方文档为准）。
+
+**站内延伸**
+
+- [注意力机制演进：从 MHA 到 GQA 与 MLA](/blog/注意力机制演进-从mha到gqa与mla/)（机制总论与时间线）
+- [FlashAttention：让 n² 矩阵不落地](/blog/flashattention-分块与在线softmax/)（一次注意力计算内部的 IO）
+- [线性注意力为何回归：Gated DeltaNet](/blog/线性注意力为何回归-gated-deltanet/)（固定状态的递推机制）
+- [PagedAttention：给 KV Cache 装上虚拟内存](/blog/pagedattention-给kv-cache装上虚拟内存/)（分页、碎片与 APC）
+- [vLLM 调度系列第 7 篇：模型结构对 KV Cache 的影响](/scheduler/)（七类 KVCacheSpec 对照）
+- [大模型量化：用更少的显存跑更大的模型](/blog/大模型量化-用更少的显存跑更大的模型/)（FP8 格式与校准）
