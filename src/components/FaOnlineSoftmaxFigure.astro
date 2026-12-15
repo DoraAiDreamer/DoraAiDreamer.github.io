@@ -1,0 +1,57 @@
+---
+// 在线 softmax 数值走查：1 个 query、4 个 key、块大小 2，分数 [1,2 | 3,4]
+// 三本滚动账 m / l / õ，块 2 遇新 max 时旧账统一乘 e^-2 重标刻度
+---
+<figure>
+  <svg viewBox="0 0 640 392" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">在线 softmax：人没到齐怎么算账（分数 [1, 2｜3, 4]，块大小 2，V=[10,20,30,40]）</text>
+
+      {/* 分数行 */}
+      <text x="60" y="58" font-size="11.5" fill="#475569" font-weight="bold">分数流</text>
+      {['1', '2'].map((s, i) => (
+        <g>
+          <rect x={120 + i * 56} y="44" width="44" height="28" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+          <text x={142 + i * 56} y="62" font-size="13" font-weight="bold" fill="#0a5f78" text-anchor="middle">{s}</text>
+        </g>
+      ))}
+      <line x1="240" y1="40" x2="240" y2="76" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4,3"></line>
+      {['3', '4'].map((s, i) => (
+        <g>
+          <rect x={260 + i * 56} y="44" width="44" height="28" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+          <text x={282 + i * 56} y="62" font-size="13" font-weight="bold" fill="#b97a1f" text-anchor="middle">{s}</text>
+        </g>
+      ))}
+      <text x="164" y="88" font-size="10.5" fill="#0a5f78" text-anchor="middle">块 1</text>
+      <text x="308" y="88" font-size="10.5" fill="#b97a1f" text-anchor="middle">块 2</text>
+
+      {/* 块 1 面板 */}
+      <rect x="30" y="102" width="282" height="168" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="171" y="124" font-size="12" font-weight="bold" fill="#006377" text-anchor="middle">块 1：先记三本账</text>
+      <text x="48" y="152" font-size="11.5" fill="#334155">m₁ = max(1, 2) = <tspan font-weight="bold">2</tspan>（当场最高分）</text>
+      <text x="48" y="182" font-size="11.5" fill="#334155">l₁ = e⁻¹ + 1 ≈ <tspan font-weight="bold">1.368</tspan>（折算积分）</text>
+      <text x="48" y="212" font-size="11.5" fill="#334155">õ₁ = e⁻¹·10 + 1·20</text>
+      <text x="48" y="232" font-size="11.5" fill="#334155">≈ <tspan font-weight="bold">23.68</tspan>（累计加权结果，未归一化）</text>
+      <text x="48" y="258" font-size="10" fill="#94a3b8">此时只见过分数 1、2，账已能滚动下去</text>
+
+      {/* 块 2 面板 */}
+      <rect x="328" y="102" width="282" height="168" rx="10" fill="#fffaf2" stroke="#e6a23c" stroke-width="1.4"></rect>
+      <text x="469" y="124" font-size="12" font-weight="bold" fill="#b97a1f" text-anchor="middle">块 2：来了新冠军 4，旧账先打折</text>
+      <rect x="346" y="134" width="246" height="26" rx="6" fill="#fdf0e0" stroke="#e6a23c" stroke-dasharray="3,3"></rect>
+      <text x="469" y="151" font-size="10.5" fill="#b97a1f" text-anchor="middle" font-weight="bold">旧账统一 × e^(2−4) = e⁻² ≈ 0.135（重标刻度）</text>
+      <text x="346" y="184" font-size="11.5" fill="#334155">m₂ = max(2, 3, 4) = <tspan font-weight="bold">4</tspan></text>
+      <text x="346" y="210" font-size="11.5" fill="#334155">l₂ = e⁻²·1.368 + e⁻¹ + 1 ≈ <tspan font-weight="bold">1.553</tspan></text>
+      <text x="346" y="236" font-size="11.5" fill="#334155">õ₂ = e⁻²·23.68 + e⁻¹·30 + 40 ≈ <tspan font-weight="bold">54.24</tspan></text>
+      <text x="346" y="260" font-size="10" fill="#94a3b8">打折是 exp 非线性逼出来的，普通流式均值没有这一步</text>
+
+      {/* 对拍结果 */}
+      <rect x="30" y="288" width="580" height="62" rx="10" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"></rect>
+      <text x="320" y="312" font-size="12" fill="#0a7a50" text-anchor="middle" font-weight="bold">流式：O = õ₂ / l₂ = 54.24 / 1.553 ≈ 34.93</text>
+      <text x="320" y="334" font-size="12" fill="#0a7a50" text-anchor="middle">一次性：softmax([1,2,3,4])·V = 34.93 ✓ 两条路同一个数，全程没存过 n×n 矩阵</text>
+
+      <text x="320" y="378" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：三个滚动数加一次打折，不看全行也算对 softmax——换成一块一块流入，递推结构不变
+      </text>
+    </g>
+  </svg>
+</figure>

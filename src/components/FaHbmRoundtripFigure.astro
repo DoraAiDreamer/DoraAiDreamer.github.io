@@ -1,0 +1,58 @@
+---
+// FlashAttention 钩子图：朴素实现中一份 n×n 注意力矩阵在 HBM/SRAM 间的多趟往返
+// 只画痛点（两写三读），不剧透 tiling 解法
+---
+<figure>
+  <svg viewBox="0 0 640 372" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="rt-down" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#b14a4a"></path>
+      </marker>
+      <marker id="rt-up" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#64748b"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">朴素实现：一份 n×n 注意力矩阵的 HBM 多趟往返</text>
+
+      {/* SRAM 层 */}
+      <rect x="30" y="44" width="580" height="74" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.4"></rect>
+      <text x="46" y="66" font-size="11.5" font-weight="bold" fill="#006377">片上 SRAM（小而快，每个 SM 私有）</text>
+      {['① QKᵀ 计算', '② softmax', '③ P·V 计算'].map((t, i) => (
+        <g>
+          <rect x={70 + i * 190} y="78" width="140" height="30" rx="7" fill="#d9eef3" stroke="#0085a1"></rect>
+          <text x={140 + i * 190} y="97" font-size="11.5" font-weight="bold" fill="#0a5f78" text-anchor="middle">{t}</text>
+        </g>
+      ))}
+
+      {/* HBM 层（标题放块下方，避开纵向箭头） */}
+      <rect x="30" y="200" width="580" height="82" rx="10" fill="#f4f6f8" stroke="#cbd5e1" stroke-width="1.4"></rect>
+      <rect x="70" y="218" width="140" height="28" rx="7" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="140" y="236" font-size="11" fill="#b14a4a" text-anchor="middle" font-weight="bold">S = QKᵀ（n×n）</text>
+      <rect x="260" y="218" width="140" height="28" rx="7" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="330" y="236" font-size="11" fill="#b14a4a" text-anchor="middle" font-weight="bold">P = softmax(S)</text>
+      <rect x="450" y="218" width="140" height="28" rx="7" fill="#eef2ff" stroke="#7c9cf0"></rect>
+      <text x="520" y="236" font-size="11" fill="#4255c4" text-anchor="middle" font-weight="bold">P、V（再读一遍）</text>
+      <text x="46" y="270" font-size="11.5" font-weight="bold" fill="#475569">显存 HBM（大而慢，全卡共享）</text>
+
+      {/* 往返箭头（中段留空，不与任何文字相交） */}
+      <line x1="140" y1="118" x2="140" y2="216" stroke="#b14a4a" stroke-width="2" marker-end="url(#rt-down)"></line>
+      <text x="150" y="166" font-size="10.5" fill="#b14a4a" font-weight="bold">写 S</text>
+      <line x1="298" y1="216" x2="298" y2="120" stroke="#64748b" stroke-width="1.8" marker-end="url(#rt-up)"></line>
+      <text x="288" y="166" font-size="10.5" fill="#64748b" font-weight="bold" text-anchor="end">读 S</text>
+      <line x1="362" y1="118" x2="362" y2="216" stroke="#b14a4a" stroke-width="2" marker-end="url(#rt-down)"></line>
+      <text x="372" y="166" font-size="10.5" fill="#b14a4a" font-weight="bold">写 P</text>
+      <line x1="520" y1="216" x2="520" y2="120" stroke="#64748b" stroke-width="1.8" marker-end="url(#rt-up)"></line>
+      <text x="510" y="166" font-size="10.5" fill="#64748b" font-weight="bold" text-anchor="end">读 P + 读 V</text>
+
+      {/* 计数框与 take-away */}
+      <rect x="30" y="294" width="580" height="40" rx="9" fill="#fff7f7" stroke="#e67e7e" stroke-dasharray="4,3"></rect>
+      <text x="320" y="311" font-size="11.5" fill="#b14a4a" text-anchor="middle" font-weight="bold">一份分数矩阵至少两写三读；n=4096、fp16 时仅一个头就 32 MiB，算完即弃</text>
+      <text x="320" y="327" font-size="10.5" fill="#b14a4a" text-anchor="middle">真正贵的不是这 32 MiB 包含的乘加，而是它在两层存储之间被搬来搬去的流量</text>
+
+      <text x="320" y="358" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：n×n 矩阵每层两写三读，搬运量碾压它包含的计算——优化首先要少搬字节，而不是少做乘加
+      </text>
+    </g>
+  </svg>
+</figure>

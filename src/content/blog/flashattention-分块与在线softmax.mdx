@@ -1,0 +1,328 @@
+---
+title: "FlashAttention：让 n² 矩阵不落地"
+subtitle: "从在线 softmax 到分块计算：数学等价的 IO 革命，以及 Ring Attention 与 FA1–4 演进"
+date: 2026-12-15
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "大模型"
+  - "注意力机制"
+  - "FlashAttention"
+  - "GPU"
+  - "推理"
+---
+
+import Expand from "../../components/Expand.astro";
+import FaHbmRoundtripFigure from "../../components/FaHbmRoundtripFigure.astro";
+import FaOnlineSoftmaxFigure from "../../components/FaOnlineSoftmaxFigure.astro";
+import FaTilingGridFigure from "../../components/FaTilingGridFigure.astro";
+import FaRingFigure from "../../components/FaRingFigure.astro";
+
+[《注意力机制演进：从 MHA 到 GQA 与 MLA》](/blog/注意力机制演进-从mha到gqa与mla/)把 FlashAttention 归在主线①「精确、更好算」——它不改变注意力的数学结果，只改变计算在硬件上的执行方式。本文是这条主线的深水区：为什么朴素实现慢、不存完整 $n\times n$ 矩阵怎么算出一样的 softmax、四张卡怎么环成一条长序列，以及 FA1 到 FA4 各改了什么。前置知识只有两样：标准注意力公式和 KV Cache 概念，不需要 CUDA 基础。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **HBM**：GPU 显存，容量大（如 80 GB）但带宽相对低，全卡共享。
+- **SRAM**：每个 SM（GPU 计算单元）私有的片上快速存储，单块仅百 KB 级，带宽数量级高于 HBM。
+- **算术强度**：每从显存搬 1 字节能做几次乘加；强度越低越容易被带宽卡住。
+- **分块（tiling）**：把大矩阵切成能放进片上存储的小块，一块一块算。
+- **在线 softmax（online softmax）**：数据流式流入、边到边算的 softmax，不需要先看全整行。
+- **IO 复杂度**：在两层存储之间读写字节数的渐近量级，对照的是 FLOP（浮点运算次数）复杂度。
+
+</Expand>
+
+## 1. 钩子：32 GiB 的「过客矩阵」
+
+本节回答一个问题：标准注意力实现到底浪费在哪。
+
+取一组很常见的配置：32 个注意力头、序列长度 $n=4096$、fp16（每数 2 字节）、head_dim 为 128，batch=1 的 MHA 模型。一个头、一层的注意力分数矩阵大小是：
+
+$$
+4096\times 4096\times 2\ \text{B}=32\ \text{MiB}
+$$
+
+32 个头就是 **1 GiB/层**；按 32 层算，整条前向产生的分数矩阵流量累计 **32 GiB**——而这些矩阵算完即弃，没有一个需要保留。作为对照，同一条序列的 KV Cache 约为 $512\ \text{KiB/token}\times 4096=2\ \text{GiB}$，是全程常驻、decode 时反复读取的状态。
+
+这里有三个口径必须分清，否则会算错显存账：
+
+1. **32 GiB 是累计过境字节，不是峰值占用**。32 层串行执行，同一时刻只有当前层约 1 GiB 的矩阵在显存里；eager 实现里 $S$、加掩码的 $S$、$P$ 等多个中间张量并存，峰值还会高于 1 GiB。
+2. **朴素实现的实际流量是 footprint 的数倍**。一份分数矩阵至少经历「两写三读」：$S=QK^\top$ 写 HBM，softmax 读 $S$、写 $P$，$PV$ 再读 $P$ 和 $V$。你可能想问为什么不是 64 GiB——$P$ 可以覆盖 $S$ 的存储，但读写往返一趟都省不掉。
+3. **训练时过客会变成住户**。反向传播需要注意力概率矩阵 $P$，朴素做法只能把它整份存下来，于是 $O(n^2)$ 激活真实地近似常驻，长序列直接 OOM。这才是 FlashAttention 省显存（从 $O(n^2)$ 降到 $O(n)$ 额外内存）的动机，而不只是省时间。
+
+<FaHbmRoundtripFigure />
+
+*图 1：朴素 SDPA 在两层存储间的多趟往返。n=4096、fp16 时仅一个头的分数矩阵就 32 MiB；真正贵的不是它包含的乘加，而是搬来搬去的流量。*
+
+## 2. 硬件舞台：两层存储与算术强度
+
+本节回答：为什么「省搬运」比「省 FLOP」更关键。
+
+GPU 的存储是分层的。HBM 容量大但慢，片上 SRAM 小而快。以 A100 为例，HBM 带宽按封装分四档（NVIDIA 官方 datasheet）：
+
+| 型号 | 显存 | TDP | HBM 带宽 |
+| --- | --- | --- | --- |
+| A100 40GB SXM4 | HBM2 | 400W | 1.555 TB/s |
+| A100 40GB PCIe | HBM2 | 250W | 1.555 TB/s |
+| A100 80GB PCIe | HBM2e | 300W | 1.935 TB/s |
+| A100 80GB SXM4 | HBM2e | 400W | 2.039 TB/s |
+
+规律是带宽跟随显存代际（HBM2/HBM2e）而不是封装形态。FlashAttention 论文使用的片上带宽估算约 **19 TB/s**——注意口径：这是论文按 108 个 SM、每 SM 192 KB 片上存储做的**全卡聚合估算值（2022，A100）**，单 SM 能寻址的只有自己那 192 KB，不存在一块 20 MB 的统一 SRAM。H100 SXM5 的 HBM 为 3.35 TB/s（PCIe 版 H100 为 2.0 TB/s），H200 4.8 TB/s、B200 8 TB/s，两个数量级的差距跨代稳定。
+
+用比喻帮助理解：HBM 像仓库，SRAM 像办公桌。数据要从仓库搬到桌上才能加工，桌子小、仓库远，跑一趟的时间够做好几次运算。这个比喻有四个不成立的面：
+
+- 桌子是**每个 SM 私有**的，没有全卡共用的一张大办公桌；
+- 桌上桌下不会自动同步，load/store 是显式指令；
+- 搬运是拷贝不是搬走，原件仍在 HBM；
+- 块太大放不进桌子时，只能改切法——这直接决定了后面分块的块大小。
+
+《一次推理的旅程》用「开卷考试」讲过同一组概念，《算力是什么》给了更完整的图书馆→阅览室→储物间→课桌四级金字塔（含 TMA、warp 等术语），本文按 FlashAttention 论文把金字塔简化成两级，L2 与寄存器被抽象掉。
+
+## 3. 在线 softmax：人没到齐怎么算账
+
+本节回答：不知道全局最大值时，怎么流式算出 softmax。这是全文最陡的一节，我们分三级台阶走。
+
+**台阶 1：先讲个记账的故事。** 评委一个个进场给选手打分，你手里只滚动记三个数：当场最高分、按规则折算后的累计积分、累计加权结果。每来一个新冠军（更高的分），就把旧账统一乘一个不大于 1 的折扣再并入新账。全场走完时账已经算完，从不需要所有评委同时在场。
+
+这个比喻有一处失灵必须讲明：普通的流式求平均并不需要「打折」这一步，折扣是 softmax 里 exp 非线性逼出来的——下面用规范定义说明原因。
+
+**台阶 2：规范定义。** softmax 有个平移不变性：
+
+$$
+\mathrm{softmax}(x)=\mathrm{softmax}(x-c),\quad \text{任意常数 }c
+$$
+
+实践中选 $c$ 为当前行最大值，防止 exp 上溢。把输入逐个流入，维护三个滚动量：当前最大值 $m$、归一化分母的未归一化形式 $l$、未归一化输出 $\tilde{o}$。新到一个块、其行最大值为 $m_{\text{new}}$ 时，三行递推是：
+
+$$
+m_{\text{new}}=\max(m_{\text{old}},\ \mathrm{rowmax})
+$$
+
+$$
+l_{\text{new}}=e^{m_{\text{old}}-m_{\text{new}}}\,l_{\text{old}}+\mathrm{rowsum}\!\left(e^{S_{\text{block}}-m_{\text{new}}}\right)
+$$
+
+$$
+\tilde{o}_{\text{new}}=e^{m_{\text{old}}-m_{\text{new}}}\,\tilde{o}_{\text{old}}+e^{S_{\text{block}}-m_{\text{new}}}V_{\text{block}}
+$$
+
+循环结束后做一次归一化：$O=\tilde{o}/l$。关键在指数项 $e^{m_{\text{old}}-m_{\text{new}}}$——遇到新冠军时它小于 1，旧账被整体「重标刻度」（rescale，与 [PagedAttention 专文](/blog/pagedattention-给kv-cache装上虚拟内存/)的措辞一致），这就是故事里那个折扣。该思想源自 Milakov 与 Gimelshein 2018 年的[在线 softmax 论文](https://arxiv.org/abs/1805.02867)。
+
+**台阶 3：最小数值例子，手工对拍。** 1 个 query、4 个 key、块大小 2，分数为 $[1,2\mid 3,4]$，取 $V=[10,20,30,40]$。
+
+<FaOnlineSoftmaxFigure />
+
+*图 2：两块走查。块 1 记下 m=2、l≈1.368；块 2 新冠军是 4，旧账统一乘 e⁻²≈0.135 再并入。流式结果 54.24/1.553≈34.93，与一次性 softmax([1,2,3,4])·V 完全相同。*
+
+- 块 1：$m_1=2$，$l_1=e^{-1}+1\approx 1.368$，$\tilde{o}_1=e^{-1}\cdot 10+1\cdot 20\approx 23.68$；
+- 块 2：新最大值 $m_2=4$，旧账先乘 $e^{2-4}=e^{-2}\approx 0.135$，$l_2=e^{-2}\cdot 1.368+e^{-1}+1\approx 1.553$，$\tilde{o}_2=e^{-2}\cdot 23.68+e^{-1}\cdot 30+40\approx 54.24$；
+- 对拍：$O=\tilde{o}_2/l_2=54.24/1.553\approx \mathbf{34.93}$，而直接算 $\mathrm{softmax}([1,2,3,4])\cdot V$（权重约为 0.0321/0.0871/0.2369/0.6439）也是 34.93。
+
+从「一个数一个数流入」换成「一块一块流入」，递推结构完全不变，只是标量 $x_i$ 换成瓦片矩阵 $S_{ij}$——这不是算法切换，是同一条递推的矩阵化。
+
+<Expand title="扩展阅读：完整块形式推导与 log-sum-exp">
+
+设瓦片 $S_{ij}=Q_iK_j^\top$。每读入一个新瓦片，先求块内行最大值，按上面三式更新 $m,l,\tilde{o}$；被因果掩码排除的位置同时排除出最大值与 exp 求和。工程实现常把 $m$ 与 $l$ 合并存成一个量 $L=m+\log l$（log-sum-exp），反向传播时由它复原归一化常数。FlashAttention-2 进一步只存 $L$，并把每个瓦片的重标刻度延迟到内层循环结束时统一做一次，减少非矩阵乘运算——A100 上非 matmul 的 FP32 吞吐只有 19.5 TFLOPs/s，而 FP16 矩阵乘峰值 312 TFLOPs/s，这类「杂活」能省则省。
+
+</Expand>
+
+## 4. 分块机制与数学等价性
+
+本节回答：$n\times n$ 不落地，结果凭什么和朴素实现一样。
+
+FlashAttention 的执行顺序是两层循环：外层遍历 $Q$ 块（行），内层遍历 $K/V$ 块（列）。每读入一个 $K/V$ 瓦片，就在 SRAM 内完成 $S_{ij}$、掩码、在线 softmax 更新，并把结果累积进该 $Q$ 块的输出行；**完整的 $n\times n$ 矩阵自始至终不写回 HBM**。
+
+因果注意力按「可见集合」处理（与 [ChunkedPrefill 专文](/blog/chunkedprefill-把长prompt切成节拍器能消化的小块/)的等价性框架一致）：对角线上方的块整块跳过，对角块内部做三角掩码，被掩码的位置同时排除出最大值与 exp 求和。
+
+<FaTilingGridFigure />
+
+*图 3：Q 块逐行、KV 块逐列的分块网格。下三角整块计算、对角块带三角掩码、上三角整块跳过；每块只更新 m/l/õ。*
+
+IO 账在正文给两项账单就够：每个瓦片的线性搬运总量是 $O(Nd)$，而 $K/V$ 瓦片被多个 $Q$ 块重复读取带来 $O(N^2d^2/M)$ 的片外流量，其中 $M$ 是**单个 SM 可用的片上存储大小**。完整定理放折叠区。
+
+<Expand title="扩展阅读：IO 复杂度定理（含正确前提条件）">
+
+FlashAttention 论文 Theorem 2 的原文条件是 $d\le M\le Nd$（注意：不是 $d^2\le M$）：
+
+- 标准注意力的 HBM 访问量为 $\Theta(N^2+Nd)$，额外显存 $\Theta(N^2)$；
+- FlashAttention 的 HBM 访问量为 $\Theta(N^2d^2/M)$，额外显存仅 $\Theta(N)$（Theorem 1：FLOPs 仍是 $O(N^2d)$，一个没少）。
+
+$d^2\ll M$ 不是定理假设，而是论文解释实际收益的工况 prose：典型 $d=64\sim128$、$M$ 约 100 KB 时 $d^2$ 远小于 $M$，所以实测能省一个 $M/d^2$ 量级的 HBM 访问（论文 Figure 2 称最多约 9×）。反向传播满足同形式定理（Theorem 5）。
+
+</Expand>
+
+四条边界每条都挂着机制原因：
+
+1. **FLOP 没有减少**。省的是字节不是乘加，数学上返回的仍是 $O=\mathrm{softmax}(QK^\top)V$。
+2. **prefill 与 decode 是两个故事**。prefill 时 $n\times n$ 物化是主瓶颈，分块把注意力从 memory-bound 拉回 compute-bound，这是 2× 级收益的来源。decode 时 query 只有 1 个，根本不存在 $n\times n$ 矩阵（只有 $1\times n$），瓶颈是把整段 KV 从 HBM 读一遍的带宽地板——这个地板 tiling 一个字节都省不掉；$1\times n$ 中间量的落地照省，但相对 KV 读取占比很小、不是大头。decode 侧真正救 SM 利用率的是另一个机制：
+
+   <Expand title="FlashDecoding / split-KV：decode 怎么救并行度">
+
+   单 query 时一块 SM 就能算完注意力，其余 SM 闲置。FlashDecoding 沿 KV 序列维把任务切成多个 split，各 SM 并行算出部分输出与各自的 LSE（log-sum-exp），再按 LSE 做一次归约合并。vLLM 的 FlashAttention 后端有 `max_num_splits` 类参数控制 split 上限（具体参数名与默认值以 0.21 官方文档为准），FlashInfer、Triton 后端的两阶段 split-KV 是同一思想。
+
+   </Expand>
+
+3. **不省 KV Cache**。FlashAttention 管的是一次注意力计算内部的事，KV 驻留是 PagedAttention、GQA/MLA 的战场（见 [KV Cache 存储专题](/blog/kv-cache存储-从字节账到mla权重吸收/)）。顺带一提，cascade attention（公共前缀按 LSE 合并）与 FlashAttention 同样正交、可叠加。
+4. **数学等价不等于逐位（bitwise）一致**。准确的表述分三段：它是 exact 算法、无近似（FA1/FA2 论文原文均称 "no approximation"），训练困惑度与基线一致；但分块改变了浮点累加顺序，fp16 下与朴素实现有微小数值差异，不保证 bitwise 相同。在线 softmax 及时重标刻度，数值稳定性通常不差于甚至优于朴素实现——它不是近似算法。
+
+## 5. 反向传播：用重算换 IO（训练专属）
+
+本节是训练机制，纯推理读者可跳过。
+
+反向传播需要注意力概率矩阵 $P$。朴素选择是把 $n\times n$ 的 $P$ 存进 HBM，代价是巨大显存与两趟搬运；FlashAttention 选择不存——反向时拿前向保存好的 $Q/K/V$，在 SRAM 里按同样的分块方式把注意力**重算一遍**。
+
+这是一笔明确的权衡：注意力部分的 FLOPs 近似翻倍，换掉 $O(n^2)$ 的激活显存与 HBM 流量。净收益成立的前提是注意力处于 memory-bound 区；序列很短、计算密集的场景里重算优势收窄。这与[《一次推理的旅程》](/blog/一次推理的旅程-prefill与decode/)讲过的激活重算（selective recomputation）是同一套经济学：用便宜的计算换昂贵的存储。
+
+## 6. 四代演进与 vLLM 现状
+
+本节回答：FA1/2/3/4 各改了什么，以及今天的引擎实际用谁。所有速度数字都挂硬件与测试条件，不可跨场景外推。
+
+| 代际 | 年份 | 核心机制 | 数字（带条件） |
+| --- | --- | --- | --- |
+| FA1 | 2022 | IO 感知分块 + 在线 softmax | GPT-2 medium、n=1024、head_dim 64、16 头、batch 64、前向+反向、A100：HBM 访问 40.3→4.4 GB、runtime 41.7→7.3 ms、GFLOPs 66.6→75.2（论文 Figure 2 原表） |
+| FA2 | 2023 | 沿序列维并行、warp 间切分 Q 共享 K/V、减少非 matmul FLOP、延迟重标刻度、只存 LSE | **kernel 基准约 2× 于 FA1**（A100、达峰值 50–73%、最高约 230 TFLOPs/s）；**GPT 端到端训练仅 1.3×**（8×A100、1.3B/2.7B 模型、约 225 TFLOPs/s、72% MFU）——两个口径不可混用 |
+| FA3 | 2024 | Hopper 专属（sm90）：WGMMA 异步矩阵乘 + TMA 异步搬运 + warp specialization（producer/consumer、pingpong） | H100：FP16 前向约 1.5–2.0× 于 FA2、最高约 740 TFLOPs/s；FP8 约 1.2 PFLOPs/s。背景是 FA2 在 H100 上利用率仅约 35% |
+| FA4 | 2025–26 | Blackwell（sm100）协同设计：TMEM 张量存储 + 2-CTA MMA + 软件模拟 exp + CuTe-DSL 实现 | MLSys 2026 论文；PyPI 上 flash-attn-4 仍为 beta（以官方发布页为准） |
+
+FA3 依赖 WGMMA 与 TMA 两条 Hopper 独有指令，Ampere 跑不了，Blackwell 上 FA3 也不可用——FA4 是为新硬件重做的一代，不是 FA3 的小升级。
+
+**FP8 精度口径框（极易误解）**：FA3/FA4 的 FP8（E4M3）只用于 $QK^\top$ 与 $PV$ 两个矩阵乘，WGMMA 累加器是 FP32，softmax 与重标刻度全程在 FP32 进行；论文报告的「训练 loss 对齐 BF16」是有配套条件的结论——block-wise 量化加 incoherent processing（用随机正交矩阵打散 outlier），朴素 per-tensor FP8 会明显掉点。还要分清两件事：**FP8 attention 是计算精度，FP8 KV Cache 是存储量化**，后者见量化专文与 KV 存储专题。
+
+<Expand title="vLLM 0.21 的注意力后端快照（以官方文档为准）">
+
+vLLM 在 CUDA 上维护一套按硬件代际与注意力类型分流的后端优先级（本地源码 `vllm/platforms/cuda.py`、`vllm/v1/attention/backends/fa_utils.py`）：
+
+- 标准注意力：SM8x/SM9x 上 `FLASH_ATTN > FLASHINFER > TRITON_ATTN`；SM10x（Blackwell）上 `FLASHINFER > FLASH_ATTN > TRITON_ATTN`；
+- MLA：Hopper 优先 `FLASH_ATTN_MLA`（FA3 路线），Blackwell 优先 `FLASHINFER_MLA`；ROCm 默认 `ROCM_ATTN`；
+- 版本选择（`fa_utils.py:78-168`）：sm90 选 FA3、sm100 选 FA4、其余 FA2；回退规则至少四条——SM100 上请求 FA3 改写为 FA4（FA4 不可用则 FA2）、ALiBi 场景 FA3/FA4 回退 FA2、TMEM 容量不足（head_dim>128，MLA 的 192 例外）回退 FA2、batch invariance 场景回退 FA2；
+- CUDA 用的是 vLLM 自己的 `vllm-flash-attn` fork，ROCm 用上游 flash-attn；实际跑的是分页/varlen 形态——以 block table 为输入、在分页布局上计算，不是教科书里的连续张量。分页是存储布局、FlashAttention 是其上的内核，二者正交且实际合一。
+
+</Expand>
+
+## 7. Ring Attention：把超长序列摊到一个环上
+
+本节回答：单卡显存放不下的序列怎么跨卡算。
+
+先讲机制。$K/V$ 块按卡分环放置，每张卡持有自己的一个 $Q$ 块；每轮把手中的 $K/V$ 块顺传给下一卡、同时接收上一卡的块，边收边在本卡算注意力，计算与通信重叠。环转一整圈后，每张卡都读过全部 $K/V$ 块，输出与单机完整注意力精确相同——Ring Attention 论文原文强调 "without making approximations"。
+
+用比喻帮助理解：像圆桌会议上每人握自己的题单（$Q$ 块），文件夹（$K/V$ 块）每轮顺传一格，传递与阅读同时进行。围栏有三：每人的阅读总量一点没少，总 FLOP 仍是 $O(n^2d)$，省的是单卡显存与空等；环转一圈单卡通信量为 $O(nd)$、环步数随卡数线性；因果掩码下各卡负载不均（对角块只算一半），需要交错分片来平衡。
+
+<FaRingFigure />
+
+*图 4：4 卡环形时序。KV 块环转一圈、每卡算自己的 Q，通信藏在计算背后。*
+
+论文机制与引擎落地不是一回事，分三层看（vLLM 0.21 源码核对）：
+
+1. **训练侧成熟**：Megatron-LM 的上下文并行（ring + zigzag 排布）、DeepSpeed Ulysses（all-to-all 路线）。
+2. **推理 decode 已产品化**：vLLM 的 DCP（Decode Context Parallelism）已支持 MLA/GQA，默认通信不是字面 ring P2P，而是 AllGather $Q$ → 本地注意力 → 按 LSE 在线合并（另有 all-to-all 打包模式）；并行度上限与 TP 规模相关，先 TP 后 DCP。
+3. **推理 prefill 仍在活跃开发**：0.21 中后端基类 `supports_pcp` 默认 False 且全后端无一覆写，官方文档措辞为 "under active development"，不要当成已普及的功能。
+
+<Expand title="Ring vs Ulysses 五轴对比（含 Megatron CP 的出处说明）">
+
+| 轴 | Ring / Megatron CP | DeepSpeed Ulysses |
+| --- | --- | --- |
+| 通信原语 | 环形 P2P send/recv | all-to-all |
+| 切分单位 | KV 块（序列维切块） | 注意力头 |
+| 通信轮次 | 等于环上卡数 P | 每前向 2 次 all-to-all（含反向 4 次） |
+| 约束 | 无头数约束，但因果掩码负载倾斜 | 并行度 P ≤ 注意力头数且整除，GQA/MQA 下头少、约束更紧 |
+| 每卡通信量 | 每轮传 $N/P\times d$，共 P 轮 | 头数与卡数同比时单链路通信量恒定 |
+
+出处说明（容易引错）：Korthikanti 等人的 [2205.05198](https://arxiv.org/abs/2205.05198)（MLSys 2023）内容是选择性激活重算与 sequence parallelism，**其 arXiv v1 与 MLSys camera-ready 均不含 Context Parallelism 章节**；Megatron CP 的一手出处应挂 NVIDIA Megatron-LM 官方文档，以及统一两种路线的 [USP 论文（2405.07719）](https://arxiv.org/abs/2405.07719)——USP 明确说自己的 SP-Ring 基于 Megatron-LM 内置 CP 实现。因果负载不均的解法见 [Striped Attention（2311.09431）](https://arxiv.org/abs/2311.09431)；更早的块式基础是 [Blockwise Parallel Transformer（2305.19370）](https://arxiv.org/abs/2305.19370)。Ulysses 论文为 [2309.14509](https://arxiv.org/abs/2309.14509)。
+
+</Expand>
+
+## 8. 收束：四件不同的事
+
+结尾用一张「分工图」把本文放回站内知识网。它们优化的是四个不同层次，彼此正交：
+
+| 机制 | 管的事 | 站内深链 |
+| --- | --- | --- |
+| **FlashAttention** | 一次注意力计算在 kernel 内怎么算（IO 与分块） | 本文 |
+| **PagedAttention** | KV 在显存里怎么放（分页、共享、回收） | [专文](/blog/pagedattention-给kv-cache装上虚拟内存/) |
+| **Chunked Prefill** | 时间步怎么切（prefill 与 decode 怎么排班） | [专文](/blog/chunkedprefill-把长prompt切成节拍器能消化的小块/) |
+| **GQA / MLA** | KV 本身做多小（结构压缩） | [注意力总论](/blog/注意力机制演进-从mha到gqa与mla/)、[KV 存储专题](/blog/kv-cache存储-从字节账到mla权重吸收/) |
+
+最后才说那句总论里的结论：FlashAttention 改的是「怎么算」、不改数学结果，因此与 GQA/MLA、量化、分页可以自由叠加——今天 vLLM 的 FlashAttention 后端本来就直接跑在分页 KV 上。
+
+---
+
+## 自测（答案点击展开）
+
+**Q1. 用分数 [1,2｜3,4]、块大小 2 手工走一遍在线 softmax，验证两块结果等于一次性 softmax。**
+
+<Expand title="查看答案">
+
+块 1：$m_1=2$，$l_1=e^{-1}+1\approx 1.368$，$\tilde{o}_1\approx 23.68$（取 $V=[10,20,30,40]$）。块 2：$m_2=4$，旧账乘 $e^{-2}\approx 0.135$，$l_2\approx 1.553$，$\tilde{o}_2\approx 54.24$。输出 $O=54.24/1.553\approx 34.93$；直接算 softmax 权重 0.0321/0.0871/0.2369/0.6439 乘 $V$ 同为 34.93。
+
+</Expand>
+
+**Q2. softmax 为什么要先减最大值？在线递推里这个「减」变成了什么操作？**
+
+<Expand title="查看答案">
+
+防止 exp 上溢：平移不变性保证减任意常数结果不变，减行最大值让最大指数项为 $e^0=1$。在线递推里它变成「遇新最大值时把旧账整体乘 $e^{m_{\text{old}}-m_{\text{new}}}$」的重标刻度操作；普通流式均值没有这一步，是 exp 非线性特有的。
+
+</Expand>
+
+**Q3. FlashAttention 能不能省 KV Cache？为什么？**
+
+<Expand title="查看答案">
+
+不能。它优化的是单次注意力计算内部的 HBM 往返，$n\times n$ 中间矩阵不落地；KV Cache 是跨 token 常驻的状态，由 GQA/MLA 压缩结构、PagedAttention 管布局。两者正交，实际引擎里同时开启。
+
+</Expand>
+
+**Q4. decode 阶段「$n^2$ 的故事」为什么不成立？FlashDecoding 解决的是什么问题？**
+
+<Expand title="查看答案">
+
+decode 时 query 只有 1 个，分数是 $1\times n$ 向量而非 $n\times n$ 矩阵，瓶颈是整段 KV 的 HBM 读取地板，tiling 省不掉这个地板。FlashDecoding/split-KV 沿 KV 维切多个 split 并行算部分输出与 LSE 再归约，解决的是单 query 下 SM 闲置、并行度不足的问题，不是省 KV 读取。
+
+</Expand>
+
+**Q5. Ring Attention 有没有省掉总算力？它到底省了什么？**
+
+<Expand title="查看答案">
+
+没省。每卡环转一圈仍读过全部 K/V，总 FLOP 还是 $O(n^2d)$，且结果精确无近似。省的是单卡显存（每卡只放 $1/P$ 的 KV）与等待时间（计算通信重叠）；代价是 $P$ 轮通信与因果负载倾斜。
+
+</Expand>
+
+**Q6（加分）. Blackwell（sm100）上 vLLM 0.21 为什么不会跑 FA3？请求了会怎样？**
+
+<Expand title="查看答案">
+
+FA3 依赖 Hopper 独有的 WGMMA/TMA，sm100 不可用。`fa_utils.py` 的逻辑是 sm100 优先 FA4；若显式请求 FA3，引擎改写为 FA4，FA4 也不可用时回退 FA2。此外 ALiBi、TMEM 容量不足（head_dim>128，MLA 192 例外）、batch invariance 等场景也会回退 FA2。
+
+</Expand>
+
+---
+
+## 参考资料
+
+**论文**
+
+1. Vaswani et al., *Attention Is All You Need*, 2017. [arXiv:1706.03762](https://arxiv.org/abs/1706.03762)
+2. Milakov & Gimelshein, *Online normalizer calculation for softmax*, 2018. [arXiv:1805.02867](https://arxiv.org/abs/1805.02867)
+3. Dao et al., *FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*, 2022. [arXiv:2205.14135](https://arxiv.org/abs/2205.14135)
+4. Dao et al., *FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning*, 2023. [arXiv:2307.08691](https://arxiv.org/abs/2307.08691)
+5. Shah et al., *FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision*, 2024. [arXiv:2407.08608](https://arxiv.org/abs/2407.08608)
+6. Liu et al., *Ring Attention with Blockwise Transformers for Near-Infinite Context*, 2023. [arXiv:2310.01889](https://arxiv.org/abs/2310.01889)
+7. DeepSpeed, *DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models*, 2023. [arXiv:2309.14509](https://arxiv.org/abs/2309.14509)
+8. Liu et al., *Blockwise Parallel Transformer for Large Context Models*, 2023. [arXiv:2305.19370](https://arxiv.org/abs/2305.19370)
+9. Chen et al., *USP: A Unified Sequence Parallelism Approach for Long Context Generative AI*, 2024. [arXiv:2405.07719](https://arxiv.org/abs/2405.07719)
+10. Friedmann et al., *Striped Attention: Faster Ring Attention for Causal Transformers*, 2023. [arXiv:2311.09431](https://arxiv.org/abs/2311.09431)
+11. Korthikanti et al., *Reducing Activation Recomputation in Large Transformer Models*, MLSys 2023. [arXiv:2205.05198](https://arxiv.org/abs/2205.05198)（选择性激活重算；Megatron CP 请查 NVIDIA Megatron-LM 官方文档）
+
+**官方文档与源码**
+
+- NVIDIA A100 Tensor Core GPU Datasheet（r4，四档带宽出处）；NVIDIA H100/H200/B200 产品规格页。
+- vLLM 0.21：`vllm/platforms/cuda.py`、`vllm/v1/attention/backends/fa_utils.py`、官方注意力后端设计文档（版本快照，以官方文档为准）。
+
+**站内延伸**
+
+- [注意力机制演进：从 MHA 到 GQA 与 MLA](/blog/注意力机制演进-从mha到gqa与mla/)（三条主线总论）
+- [PagedAttention：给 KV Cache 装上虚拟内存](/blog/pagedattention-给kv-cache装上虚拟内存/)（存储布局与 online softmax 的引擎实现）
+- [ChunkedPrefill：把长 Prompt 切成节拍器能消化的小块](/blog/chunkedprefill-把长prompt切成节拍器能消化的小块/)（可见集合等价性）
+- [一次推理的旅程：Prefill 与 Decode](/blog/一次推理的旅程-prefill与decode/)（屋顶图、算术强度、42ms）
+- [算力是什么：从一张 H100 到万卡集群](/blog/算力是什么-从一张h100到万卡集群/)（存储金字塔、warp、TMA）
+- [并行部署：一张模型怎么拆到多张 GPU 上](/blog/并行部署-一张模型怎么拆到多张gpu上/)（CP/DCP 工程部署）

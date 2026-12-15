@@ -1,0 +1,51 @@
+---
+// Ring Attention：4 卡环形传递 K/V 块，每卡持自己的 Q 块，边收边算、计算通信重叠
+---
+<figure>
+  <svg viewBox="0 0 640 340" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="ring-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#0085a1"></path>
+      </marker>
+      <marker id="ring-back" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L7,3 L0,6 Z" fill="#94a3b8"></path>
+      </marker>
+    </defs>
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">Ring Attention：K/V 块沿卡环顺传，每卡握自己的 Q 块边收边算（4 卡示意）</text>
+
+      {/* 四张卡 */}
+      {[0, 1, 2, 3].map((i) => (
+        <g>
+          <rect x={36 + i * 152} y="78" width="120" height="110" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.4"></rect>
+          <text x={96 + i * 152} y="102" font-size="12" font-weight="bold" fill="#006377" text-anchor="middle">GPU {i + 1}</text>
+          <rect x={52 + i * 152} y="112" width="88" height="26" rx="6" fill="#d9eef3" stroke="#0085a1"></rect>
+          <text x={96 + i * 152} y="129" font-size="10.5" fill="#0a5f78" text-anchor="middle" font-weight="bold">Q{i + 1}（常驻本卡）</text>
+          <rect x={52 + i * 152} y="146" width="88" height="26" rx="6" fill="#fdf0e0" stroke="#e6a23c"></rect>
+          <text x={96 + i * 152} y="163" font-size="10.5" fill="#b97a1f" text-anchor="middle" font-weight="bold">KV 块（轮转中）</text>
+        </g>
+      ))}
+
+      {/* 顺传箭头 */}
+      {[0, 1, 2].map((i) => (
+        <g>
+          <line x1={156 + i * 152} y1="133" x2={182 + i * 152} y2="133" stroke="#0085a1" stroke-width="2" marker-end="url(#ring-ar)"></line>
+        </g>
+      ))}
+      <text x="320" y="64" font-size="10.5" fill="#0a5f78" text-anchor="middle" font-weight="bold">每轮把手中 K/V 块顺传给下一卡（P2P），传递与本卡注意力计算同时进行</text>
+
+      {/* 环回箭头 */}
+      <path d="M 568 188 L 568 232 L 96 232 L 96 192" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#ring-back)"></path>
+      <text x="332" y="224" font-size="10.5" fill="#64748b" text-anchor="middle">环转一圈：每卡都读过全部 K/V 块，结果精确（无近似）</text>
+
+      {/* 围栏与 take-away */}
+      <rect x="30" y="252" width="580" height="48" rx="9" fill="#fafcfd" stroke="#dce8ef"></rect>
+      <text x="48" y="272" font-size="11" fill="#334155">围栏：每卡阅读总量一点没少，总 FLOP 仍是 O(n²d)；省的是<tspan font-weight="bold" fill="#0a5f78">单卡显存</tspan>与空等，</text>
+      <text x="48" y="290" font-size="11" fill="#334155">环步数随卡数线性、因果掩码下对角负载不均（Striped Attention 用交错分片解决）；原生场景是超长 prefill。</text>
+
+      <text x="320" y="326" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：KV 块环转一圈、每卡算自己的 Q，通信藏在计算背后——放不下的序列就摊到一个环上
+      </text>
+    </g>
+  </svg>
+</figure>
