@@ -286,6 +286,8 @@ DSA 改变的是读取：全部潜变量仍逐 token 写进分页 KV（沿用 ML
 
 **站内延伸**
 
+- [MiniMax-M4 拆解（一）：MSA2 稀疏注意力与 MoE 架构](/blog/minimax-m4-1-msa2稀疏注意力与moe架构/)（Shared-KV MQA 把单 token KV 压到约 17 KiB）
+- [MiniMax-M4 拆解（二）：MFlashKV 把 KV 卸到 SSD](/blog/minimax-m4-2-mflashkv把kv缓存卸到ssd/)（完整 FP8 历史按 4 KiB 页落 SSD、HBM 只留索引与热块）
 - [注意力机制演进：从 MHA 到 GQA 与 MLA](/blog/注意力机制演进-从mha到gqa与mla/)（机制总论与时间线）
 - [FlashAttention：让 n² 矩阵不落地](/blog/flashattention-分块与在线softmax/)（一次注意力计算内部的 IO）
 - [线性注意力为何回归：Gated DeltaNet](/blog/线性注意力为何回归-gated-deltanet/)（固定状态的递推机制）
