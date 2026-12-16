@@ -4,6 +4,14 @@ import BaseLayout from '../../layouts/BaseLayout.astro';
 // 新增模型时：把交互 HTML 放入 public/models/，在此数组追加一项即可（按录入时间倒序也可）
 const models = [
   {
+    href: "/models/minimax-m4.html",
+    name: "MiniMax-M4",
+    vendor: "MiniMax 稀宇科技",
+    added: "2026-12 录入",
+    tags: ["MoE", "MSA2 稀疏注意力", "MFlashKV SSD 卸载", "Shared-KV MQA", "多模态", "国产算力"],
+    desc: "2.74T 总参 / 66B 激活 / 1M 上下文的开放权重 MoE（权重即将开放）：68 层全部 MSA2——128Q/1KV 共享单向量（RoPE 仅 64 维、V 取 192 非旋转维），16-token 块 × top-128 = 2,048 token 预算，4× Softmax-Pool 压缩索引器，indexer 提前两层 lookahead；前 4 层 Dense、后 64 层 384 专家 top-4 + 1 共享（FP4）；631M/32 层 ViT（3D RoPE、2×2 合并）。配套 MFlashKV 把 FP8 KV 按 4 KiB 页卸到 SSD、FP4 索引常驻 HBM，无 host DRAM 层。",
+  },
+  {
     href: "/models/qwen4-max.html",
     name: "Qwen4-Max",
     vendor: "阿里通义",

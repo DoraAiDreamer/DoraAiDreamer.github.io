@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MiniMax-M4 模型结构可视化（MSA2 稀疏注意力 + MFlashKV 的 MoE）</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: "SFMono-Regular", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  .viz-root {
+    color-scheme: light;
+    --surface-0: #ffffff;
+    --surface-1: #fcfcfb;
+    --surface-2: #f3f3f0;
+    --surface-3: #e9e8e3;
+    --border: #e0dfd9;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #827f78;
+    --ink-on-accent: #ffffff;
+    --msa2:   #2a78d6;  /* blue   - MSA2 稀疏注意力 */
+    --moe:    #7a5fc0;  /* violet - MoE 前馈 */
+    --dense:  #0e9488;  /* teal   - Dense 前馈（前 4 层） */
+    --vis:    #d55181;  /* magenta- 视觉塔 */
+    --idx:    #c9821a;  /* amber  - Index Branch 索引器 */
+    --ssd:    #5d6dbf;  /* indigo - MFlashKV / SSD 存储 */
+    --draft:  #1b9e70;  /* green  - DSpark 草稿模型 */
+    --official:#1b8f5f;
+    --neutral: #827f78;
+    --good: #1b8f5f;
+    --warn: #b87700;
+    --focus: #256abf;
+    --shadow: 0 1px 2px rgba(11,11,11,.04), 0 4px 16px rgba(11,11,11,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-0: #141413;
+      --surface-1: #1a1a19;
+      --surface-2: #232321;
+      --surface-3: #2e2e2b;
+      --border: #383835;
+      --text-primary: #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted: #9a988f;
+      --ink-on-accent: #ffffff;
+      --msa2: #3987e5;
+      --moe: #9a86e0;
+      --dense: #26b3a4;
+      --vis: #e06a99;
+      --idx: #e0a038;
+      --ssd: #8b98dd;
+      --draft: #2fae7c;
+      --official: #2fae7c;
+      --neutral: #9a988f;
+      --good: #2fae7c;
+      --warn: #d9a441;
+      --focus: #6da7ec;
+      --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="dark"] .viz-root {
+    color-scheme: dark;
+    --surface-0: #141413;
+    --surface-1: #1a1a19;
+    --surface-2: #232321;
+    --surface-3: #2e2e2b;
+    --border: #383835;
+    --text-primary: #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted: #9a988f;
+    --ink-on-accent: #ffffff;
+    --msa2: #3987e5;
+    --moe: #9a86e0;
+    --dense: #26b3a4;
+    --vis: #e06a99;
+    --idx: #e0a038;
+    --ssd: #8b98dd;
+    --draft: #2fae7c;
+    --official: #2fae7c;
+    --neutral: #9a988f;
+    --good: #2fae7c;
+    --warn: #d9a441;
+    --focus: #6da7ec;
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.35);
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--surface-2); color: var(--text-primary);
+    font-family: var(--font-sans); line-height: 1.55; -webkit-font-smoothing: antialiased;
+  }
+  .viz-root { max-width: 1180px; margin: 0 auto; padding: 32px 28px 56px; background: var(--surface-0); min-height: 100vh; }
+
+  .hdr { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .hdr h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .hdr .sub { color: var(--text-secondary); font-size: 14px; margin: 0; max-width: 88ch; }
+  .hdr .sub code { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-secondary); }
+  .theme-btn {
+    appearance: none; border: 1px solid var(--border); background: var(--surface-1);
+    color: var(--text-secondary); border-radius: 8px; padding: 7px 12px; font-size: 13px;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .theme-btn:hover { border-color: var(--text-muted); color: var(--text-primary); }
+  .theme-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+  .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin: 24px 0 8px; }
+  @media (max-width: 900px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 520px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+  .stat { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px; box-shadow: var(--shadow); }
+  .stat .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); margin-bottom: 6px; }
+  .stat .v { font-size: 22px; font-weight: 650; letter-spacing: -0.01em; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+  .stat .u { font-size: 12px; color: var(--text-muted); margin-left: 3px; font-weight: 500; }
+
+  section { margin-top: 30px; }
+  h2 { font-size: 17px; margin: 0 0 6px; letter-spacing: -0.005em; }
+  .sec-desc { color: var(--text-secondary); font-size: 13.5px; margin: 0 0 14px; max-width: 100ch; }
+  .sec-desc code { font-family: var(--font-mono); font-size: 12.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+
+  /* sourcing caveat */
+  .caveat {
+    background: var(--surface-1); border: 1px solid var(--border); border-left: 3px solid var(--warn);
+    border-radius: 10px; padding: 14px 16px; font-size: 13px; color: var(--text-secondary); box-shadow: var(--shadow);
+    margin-top: 22px;
+  }
+  .caveat strong { color: var(--text-primary); }
+  .caveat code { font-family: var(--font-mono); font-size: 12px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+  .src-badge { display:inline-block; font-size: 11px; font-weight: 700; border-radius: 999px; padding: 2px 9px; margin-right: 6px; color: #fff; vertical-align: 1px; }
+  .src-badge.off { background: var(--official); }
+  .src-badge.prev { background: var(--neutral); }
+
+  /* pipeline */
+  .pipeline { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; }
+  .pipe-node {
+    flex: 1 1 0; min-width: 128px; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; box-shadow: var(--shadow);
+  }
+  .pipe-node .tag { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-muted); }
+  .pipe-node .nm { font-size: 13.5px; font-weight: 600; margin-top: 3px; }
+  .pipe-node .meta { font-size: 11.5px; color: var(--text-secondary); margin-top: 4px; font-family: var(--font-mono); line-height: 1.5; }
+  .pipe-node.vis { border-top: 3px solid var(--vis); }
+  .pipe-node.io  { border-top: 3px solid var(--neutral); }
+  .pipe-node.stack { border-top: 3px solid var(--msa2); }
+  .pipe-node.draft { border-top: 3px solid var(--draft); }
+  .pipe-arrow { display: flex; align-items: center; color: var(--text-muted); font-size: 18px; }
+  .pipe-note { font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
+  .pipe-note code { font-family: var(--font-mono); font-size: 11.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+
+  /* layer strip */
+  .strip-wrap { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+  .strip-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 12px; font-size: 13px; color: var(--text-secondary); }
+  .legend-item { display: inline-flex; align-items: center; gap: 7px; }
+  .swatch { width: 13px; height: 13px; border-radius: 3px; display: inline-block; }
+  .swatch.msa2 { background: var(--msa2); }
+  .swatch.dense { background: var(--dense); }
+  .swatch.moe { background: var(--moe); }
+  .swatch.idx { background: var(--idx); }
+  .groups { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .group { display: flex; gap: 3px; padding: 4px; border: 1px dashed var(--border); border-radius: 8px; }
+  .cell {
+    width: 20px; height: 30px; border-radius: 4px; cursor: pointer; position: relative;
+    transition: transform .12s ease, box-shadow .12s ease;
+    border: 1px solid rgba(0,0,0,.08);
+  }
+  .cell.dense { background: var(--dense); }
+  .cell.moe { background: var(--moe); }
+  .cell .nola { position: absolute; top: 2px; left: 0; right: 0; text-align: center; font-size: 8px; color: #fff; font-family: var(--font-mono); }
+  .cell:hover, .cell:focus-visible { transform: translateY(-2px); box-shadow: 0 3px 10px rgba(0,0,0,.18); outline: none; }
+  .cell.active { outline: 2px solid var(--text-primary); outline-offset: 2px; z-index: 2; }
+  .cell .glabel { position: absolute; bottom: -16px; left: 0; right: 0; text-align: center; font-size: 9px; color: var(--text-muted); font-family: var(--font-mono); }
+  .strip-more { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; border: 1px dashed var(--border); border-radius: 6px; color: var(--text-muted); font-size: 15px; }
+  .layer-detail {
+    margin-top: 22px; border-top: 1px dashed var(--border); padding-top: 12px;
+    display: grid; grid-template-columns: 150px 1fr; gap: 8px 18px; font-size: 13px; align-items: baseline;
+  }
+  .layer-detail .ld-k { color: var(--text-muted); font-size: 12px; }
+  .layer-detail .ld-v { color: var(--text-primary); }
+  .layer-detail .ld-v code { font-family: var(--font-mono); font-size: 12.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; color: var(--ink-on-accent); }
+  .pill.dense { background: var(--dense); }
+  .pill.moe { background: var(--moe); }
+  .pill.msa2 { background: var(--msa2); }
+  .pill.idx { background: var(--idx); }
+
+  /* generic cards & flow */
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .cards { grid-template-columns: 1fr; } }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+  .card h3 { margin: 0 0 2px; font-size: 15px; display: flex; align-items: center; gap: 9px; }
+  .card .card-sub { color: var(--text-muted); font-size: 12.5px; margin: 0 0 14px; }
+  .flow { display: flex; flex-direction: column; gap: 6px; }
+  .block {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; background: var(--surface-2);
+    font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  }
+  .block .blk-nm { font-weight: 600; }
+  .block .blk-dim { color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; text-align: right; }
+  .block.idx-b { border-left: 3px solid var(--idx); }
+  .block.msa2-b { border-left: 3px solid var(--msa2); }
+  .block.norm-b { border-left: 3px solid var(--neutral); }
+  .block.moe-b { border-left: 3px solid var(--moe); }
+  .block.dense-b { border-left: 3px solid var(--dense); }
+  .arrow-d { text-align: center; color: var(--text-muted); font-size: 13px; line-height: 1; }
+  .residual { font-size: 11.5px; color: var(--text-muted); margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); line-height: 1.6; }
+  .residual code { font-family: var(--font-mono); }
+
+  /* mechanism diagram */
+  .dia { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px 16px; box-shadow: var(--shadow); }
+  .dia-row { display: flex; gap: 10px; align-items: stretch; justify-content: center; flex-wrap: wrap; margin: 4px 0; }
+  .dia-box {
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface-2);
+    font-size: 12.5px; text-align: center; min-width: 120px;
+  }
+  .dia-box .db-nm { font-weight: 700; font-size: 13px; }
+  .dia-box .db-dim { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); margin-top: 3px; line-height: 1.5; }
+  .dia-box.idx-bx { border-left: 3px solid var(--idx); }
+  .dia-box.msa2-bx { border-left: 3px solid var(--msa2); }
+  .dia-box.vis-bx { border-left: 3px solid var(--vis); }
+  .dia-box.ssd-bx { border-left: 3px solid var(--ssd); }
+  .dia-arrow { display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 16px; }
+  .tok-strip { display: flex; gap: 3px; justify-content: center; flex-wrap: wrap; }
+  .tok {
+    font-family: var(--font-mono); font-size: 10.5px; padding: 5px 6px; border-radius: 4px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-secondary);
+  }
+  .mb { display: flex; gap: 3px; padding: 4px; border: 1px solid var(--msa2); border-radius: 7px; background: color-mix(in srgb, var(--msa2) 8%, transparent); }
+  .mb.dimmed { opacity: .35; border-style: dashed; }
+  .mb.picked { border-color: var(--msa2); box-shadow: 0 0 0 2px color-mix(in srgb, var(--msa2) 35%, transparent); }
+  .dia-note { font-size: 12px; color: var(--text-secondary); text-align: center; margin-top: 10px; line-height: 1.7; }
+  .dia-note code { font-family: var(--font-mono); font-size: 11.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+  .dia-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 6px; }
+  @media (max-width: 820px) { .dia-grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 520px) { .dia-grid { grid-template-columns: 1fr; } }
+  .mini-fact { border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--surface-2); font-size: 12px; }
+  .mini-fact .mf-k { color: var(--text-muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .mini-fact .mf-v { font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .mini-fact .mf-d { color: var(--text-secondary); font-size: 11.5px; margin-top: 2px; line-height: 1.5; }
+
+  /* dual-branch lanes */
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 0; }
+  @media (max-width: 820px) { .lanes { grid-template-columns: 1fr; } }
+  .lane { border: 1px solid var(--border); border-radius: 12px; padding: 14px; background: var(--surface-2); }
+  .lane.idx-lane { border-top: 3px solid var(--idx); }
+  .lane.main-lane { border-top: 3px solid var(--msa2); }
+  .lane h4 { margin: 0 0 10px; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
+  .lane .step { border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; background: var(--surface-1); font-size: 12px; margin-bottom: 6px; }
+  .lane .step b { font-size: 12.5px; }
+  .lane .step .dim { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+
+  /* storage hierarchy */
+  .tiers { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  .tier { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--surface-2); display: grid; grid-template-columns: 130px 1fr; gap: 12px; align-items: center; }
+  .tier .t-nm { font-weight: 700; font-size: 13.5px; }
+  .tier .t-sub { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); margin-top: 2px; }
+  .tier.hbm { border-left: 3px solid var(--msa2); }
+  .tier.dram { border-left: 3px solid var(--neutral); opacity: .85; }
+  .tier.ssd { border-left: 3px solid var(--ssd); }
+  .tier ul { margin: 0; padding-left: 16px; font-size: 12px; color: var(--text-secondary); line-height: 1.7; }
+  .tier code { font-family: var(--font-mono); font-size: 11.5px; background: var(--surface-1); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+
+  /* MoE diagram */
+  .moe-dia { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+  .moe-row { display: flex; gap: 10px; align-items: stretch; margin: 6px 0; }
+  .moe-box {
+    flex: 1; border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; background: var(--surface-2);
+    font-size: 12.5px; text-align: center;
+  }
+  .moe-box .mb-nm { font-weight: 600; }
+  .moe-box .mb-dim { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+  .moe-box.gate { border-left: 3px solid var(--warn); }
+  .moe-box.shared { border-left: 3px solid var(--good); }
+  .moe-box.expert { border-left: 3px solid var(--moe); }
+  .moe-experts { display: grid; grid-template-columns: repeat(32, 1fr); gap: 3px; margin: 8px 0; }
+  @media (max-width: 700px) { .moe-experts { grid-template-columns: repeat(16, 1fr); } }
+  .exp-chip {
+    background: var(--moe); color: var(--ink-on-accent); border-radius: 3px; padding: 4px 1px;
+    font-size: 8px; text-align: center; font-family: var(--font-mono); opacity: .22;
+  }
+  .exp-chip.on { opacity: 1; box-shadow: 0 0 0 2px var(--surface-1), 0 0 0 3px var(--moe); }
+  .moe-note { font-size: 12px; color: var(--text-secondary); text-align: center; margin-top: 6px; line-height: 1.6; }
+  .moe-note code { font-family: var(--font-mono); font-size: 11.5px; background: var(--surface-2); padding: 1px 4px; border-radius: 4px; color: var(--text-primary); }
+
+  /* two-col + table + callouts */
+  .two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+  .table-wrap { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  thead th {
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: .05em;
+    color: var(--text-muted); padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+  }
+  tbody td { padding: 8px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody td.code { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+  tbody td.val { font-family: var(--font-mono); font-size: 12.5px; text-align: right; white-space: nowrap; color: var(--text-primary); }
+  tbody tr:hover { background: var(--surface-2); }
+  .cat-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+  .callout {
+    background: var(--surface-1); border: 1px solid var(--border); border-left: 3px solid var(--idx);
+    border-radius: 10px; padding: 14px 16px; font-size: 13px; color: var(--text-secondary); box-shadow: var(--shadow);
+  }
+  .callout + .callout { margin-top: 14px; }
+  .callout strong { color: var(--text-primary); }
+  .callout code { font-family: var(--font-mono); font-size: 12px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; color: var(--text-primary); }
+  .callout.msa2 { border-left-color: var(--msa2); }
+  .callout.moe { border-left-color: var(--moe); }
+  .callout.vis { border-left-color: var(--vis); }
+  .callout.ssd { border-left-color: var(--ssd); }
+  .callout.draft { border-left-color: var(--draft); }
+  .callout.off { border-left-color: var(--official); }
+
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-muted); line-height: 1.8; }
+  footer code { font-family: var(--font-mono); }
+  footer a { color: var(--focus); }
+</style>
+</head>
+<body>
+<div class="viz-root" data-palette="msa2,moe,dense,vis,idx,ssd,draft">
+
+  <header class="hdr">
+    <div>
+      <h1>MiniMax-M4 模型结构（MSA2 + MFlashKV 的稀疏 MoE）</h1>
+      <p class="sub">
+        2026-12-03 发布 · 原生多模态 MoE · 68 层全部使用 MiniMax Sparse Attention 2（MSA2）·
+        384 路由专家 top-4 + 1 共享 · KV Cache 经 MFlashKV 卸载 SSD · 2.74T 总参 / 66B 激活 / 1M 上下文
+      </p>
+    </div>
+    <button class="theme-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+      <span id="themeIcon">🌙</span><span id="themeLabel">深色</span>
+    </button>
+  </header>
+
+  <div class="caveat">
+    <strong>数据口径（务必先读）：</strong>本图全部结构数字来自 MiniMax 官方
+    <strong>78 页技术报告《MiniMax-M4: Scaling Model Intelligence Under Compute Constraints》</strong>
+    （arXiv:2612.11484，2026-12-07）与配套论文 <strong>MFlashKV</strong>（arXiv:2612.09588，2026-12-06），
+    属官方论文口径。报告自称 open-weight，官方仓库 README 原文为 <code>"We will release the weights soon."</code>——
+    截至 <strong>2026-12-15</strong> 权重与 <code>config.json</code> 尚未放出，本页数字待权重发布后可再与 config 交叉核验。
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="k">总参数</div><div class="v">2.74<span class="u">T</span></div></div>
+    <div class="stat"><div class="k">激活 / token</div><div class="v">66<span class="u">B</span></div></div>
+    <div class="stat"><div class="k">上下文窗口</div><div class="v">1<span class="u">M tokens</span></div></div>
+    <div class="stat"><div class="k">层数 / 注意力</div><div class="v">68<span class="u">全 MSA2</span></div></div>
+    <div class="stat"><div class="k">路由专家</div><div class="v">384<span class="u">top-4 +1</span></div></div>
+    <div class="stat"><div class="k">模态</div><div class="v">3<span class="u">文/图/视频</span></div></div>
+  </div>
+
+  <!-- ============ Pipeline ============ -->
+  <section>
+    <h2>整体前向流水线</h2>
+    <p class="sec-desc">
+      图像/视频帧先经 32 层 MiniMax ViT 编码、2×2 合并为视觉 token，与文本 token 交错进入共享主干。
+      主干 68 层全部为 MSA2 稀疏注意力：前 4 层配 Dense 前馈，第 4 层起换成 384 专家稀疏 MoE。
+      末端 FinalNorm + LM Head；训练侧先挂 MTP 模块，后替换为 5 层 Dense 的 DSpark 草稿模型服务投机解码。
+    </p>
+    <div class="pipeline">
+      <div class="pipe-node vis">
+        <div class="tag">视觉</div>
+        <div class="nm">MiniMax ViT</div>
+        <div class="meta">631M · 32 层 · ViT-H 维度<br/>2×14×14 时空 patch · 3D RoPE</div>
+      </div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-node io">
+        <div class="tag">嵌入</div>
+        <div class="nm">Token Embedding</div>
+        <div class="meta">图文视频统一 1D 位置<br/>partial RoPE（仅 64/256 维）</div>
+      </div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-node stack">
+        <div class="tag">68 层主干</div>
+        <div class="nm">MSA2 ×（Dense/MoE）</div>
+        <div class="meta">4 Dense + 64 MoE<br/>每层双分支：Index + Main</div>
+      </div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-node io">
+        <div class="tag">输出</div>
+        <div class="nm">FinalNorm + LM Head</div>
+        <div class="meta">zero-centered RMSNorm</div>
+      </div>
+      <div class="pipe-arrow">→</div>
+      <div class="pipe-node draft">
+        <div class="tag">投机解码</div>
+        <div class="nm">DSpark ×5 层 Dense</div>
+        <div class="meta">替代早期 MTP · 梯度不回传主模型</div>
+      </div>
+    </div>
+    <p class="pipe-note">
+      训练从 24K 上下文起就启用稀疏注意力；mid-training 经 YaRN 两阶段扩到 192K 再到 1M。MSA2 的 KV 选择结果与
+      MFlashKV 的 SSD 页读取共用同一套 16-token 分块边界——模型结构与存储引擎是协同设计的，不是事后拼接。
+    </p>
+  </section>
+
+  <!-- ============ Layer strip ============ -->
+  <section>
+    <h2>68 层排布：前 4 层 Dense，其余 64 层 MoE，注意力全是 MSA2</h2>
+    <p class="sec-desc">
+      每个色块是一层（共 68 个，按 8 个一组框选）。色块区分前馈类型：青 = Dense FFN（仅第 0–3 层），紫 = MoE FFN（第 4–67 层）；
+      所有层的注意力子层都是 MSA2。左上角带 <code>×</code> 的第 0、1 层不做 indexer lookahead（回退本层输入选块）。
+      悬停/点击色块查看该层细节。
+    </p>
+    <div class="strip-wrap">
+      <div class="strip-legend">
+        <span class="legend-item"><span class="swatch dense"></span> Dense 层（4/68）</span>
+        <span class="legend-item"><span class="swatch moe"></span> MoE 层（64/68）</span>
+        <span class="legend-item"><span class="swatch msa2"></span> 注意力统一为 MSA2（含 Index + Main 双分支）</span>
+      </div>
+      <div class="groups" id="groups"></div>
+      <div class="layer-detail">
+        <div class="ld-k">当前层</div>
+        <div class="ld-v" id="ldTitle">将鼠标移到上方色块查看层细节</div>
+        <div class="ld-k">注意力子层</div><div class="ld-v" id="ldType">—</div>
+        <div class="ld-k">前馈子层</div><div class="ld-v" id="ldFfn">—</div>
+        <div class="ld-k">KV / 调度</div><div class="ld-v" id="ldCache">—</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ MSA2 mechanism ============ -->
+  <section>
+    <h2>MSA2 怎样工作：轻量索引器选块，主分支在原始 K/V 上做精确 softmax</h2>
+    <p class="sec-desc">
+      MSA2 继承初代 MSA 的双分支骨架：<strong>Index Branch</strong> 用很小的代价在块粒度打分、选出稀疏块集合；
+      <strong>Main Branch</strong> 只对被选中的 token 做精确 softmax。相比 MSA，MSA2 有四项改进，核心目标是把单 token KV 占用压到 1/4，
+      并让选块与 SSD I/O 能提前两层启动。
+    </p>
+    <div class="dia">
+      <div class="dia-row">
+        <div class="dia-box msa2-bx">
+          <div class="db-nm">因果上下文切成 16-token 块</div>
+          <div class="db-dim">1M 上下文 = 65,536 个候选块 · block ID 仅需 16 bit</div>
+          <div class="tok-strip" style="margin-top:8px;">
+            <div class="mb"><span class="tok">t0</span><span class="tok">…</span><span class="tok">t15</span></div>
+            <div class="mb"><span class="tok">t16</span><span class="tok">…</span><span class="tok">t31</span></div>
+            <div class="mb dimmed"><span class="tok">…</span><span class="tok">…</span><span class="tok">…</span></div>
+            <div class="mb dimmed"><span class="tok">块 65535</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="lanes">
+        <div class="lane idx-lane">
+          <h4><span class="swatch idx"></span> Index Branch（轻量索引，结果对 128 个 Q 头共享）</h4>
+          <div class="step"><b>① Lookahead 取数</b><div class="dim">第 n 层用第 n−2 层 attention 后、MoE 前的 x′ₙ₋₂ 做 RMSNorm（前 2 层回退本层输入）</div></div>
+          <div class="step"><b>② 压缩多头索引器</b><div class="dim">16 个 index Q 头 + 单 key 头，head_dim 128；同文档每 4 个连续 index key 经可学习 query 做 Softmax Pool 合成 1 个，每块只剩 4 个压缩 key，计算与存储均 ÷4</div></div>
+          <div class="step"><b>③ 块打分 + exact Top-128</b><div class="dim">分数取各头/各压缩窗口的最大缩放点积；推理只有矩阵乘与 max reduction，无指数运算；16-bit 分与 16-bit 块 ID 打包成 32-bit key</div></div>
+        </div>
+        <div class="lane main-lane">
+          <h4><span class="swatch msa2"></span> Main Branch（精确注意力，只看被选块）</h4>
+          <div class="step"><b>① Shared-KV MQA</b><div class="dim">128 个 Q 头共享单 KV 头，head_dim 256；每 token 只存一个 256 维向量 c 同时充当 K 与 V，KV 占用比 MSA 降 4×</div></div>
+          <div class="step"><b>② Rotary-Free Values</b><div class="dim">RoPE 只作用前 64 维：K=[R·cᴿ; cᴺ] 保留全 256 维，V 只取后 192 个非旋转维，规避逆旋转在 BF16/FP8 下的舍入误差</div></div>
+          <div class="step"><b>③ 稀疏 softmax</b><div class="dim">强制包含序列首块与局部块；在选中的 128 块 = 2,048 个 token 的<strong>原始未压缩 K/V</strong> 上计算，注意力预算与上下文总长无关</div></div>
+        </div>
+      </div>
+      <div class="dia-grid">
+        <div class="mini-fact"><div class="mf-k">块大小 / Top-k</div><div class="mf-v">16 token × 128 块</div><div class="mf-d">MSA 为 128×16；总预算都是 2,048 token，选择粒度细 8×</div></div>
+        <div class="mini-fact"><div class="mf-k">索引压缩</div><div class="mf-v">4× Softmax Pool</div><div class="mf-d">可学习加权汇聚，非平均池化；主分支仍读未压缩 K/V</div></div>
+        <div class="mini-fact"><div class="mf-k">Lookahead</div><div class="mf-v">m = 2 层</div><div class="mf-d">赢两个 MoE block + 一个 attention block 的调度/预取窗口</div></div>
+        <div class="mini-fact"><div class="mf-k">Kernel 提速 vs MSA</div><div class="mf-v">最高 8.00×</div><div class="mf-d">BF16 fwd/bwd 3.98×/1.54×；FP8 prefill/decode 4.48×/8.00×（报告 Fig.6）</div></div>
+      </div>
+      <div class="dia-note">
+        训练时 Index Branch 与主干断开（detached），用 KL loss 让每个 index 头对齐其负责的 8 个 query 头在被选 token 上的平均注意力分布。
+        选 16-token 块而非 token 级，是为了避免 indexing/I/O 碎片化，并让 8-bit KV 下每块恰好等于一个 4 KiB SSD 页（见下文 MFlashKV）。
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Layer internals ============ -->
+  <section>
+    <h2>一个 MSA2 层的内部结构</h2>
+    <p class="sec-desc">
+      注意力子层双分支并行协同，之后接前馈子层：第 0–3 层是 Dense FFN，第 4–67 层是 384 专家 MoE。归一化为 zero-centered RMSNorm。
+    </p>
+    <div class="cards">
+      <div class="card">
+        <h3><span class="swatch msa2" style="width:14px;height:14px;border-radius:4px;"></span> MSA2 注意力子层 <span class="pill msa2" style="margin-left:auto;">全 68 层</span></h3>
+        <p class="card-sub">Index Branch 提前两层选块，Main Branch 稀疏精确注意力</p>
+        <div class="flow">
+          <div class="block norm-b"><span class="blk-nm">RMSNorm</span><span class="blk-dim">zero-centered · QK-Norm 参数带 weight decay</span></div>
+          <div class="block idx-b"><span class="blk-nm">Index Branch：压缩索引 + Top-128 选块</span><span class="blk-dim">16Q/1K · dim 128 · 4× Softmax Pool · lookahead 2</span></div>
+          <div class="block msa2-b"><span class="blk-nm">Main Branch：Shared-KV MQA</span><span class="blk-dim">128Q/1KV · dim 256 · RoPE 64 维 · V 取 192 非旋转维</span></div>
+          <div class="block msa2-b"><span class="blk-nm">稀疏 softmax（2,048 token 预算）</span><span class="blk-dim">首块 + local blocks 强制保留 · FP8 E4M3 QKV</span></div>
+          <div class="block msa2-b"><span class="blk-nm">输出投影</span><span class="blk-dim">非 routed 线性层 · FP8 量化训练</span></div>
+        </div>
+        <div class="residual">
+          K/V 共享同一底层张量，反向传播时两份梯度在芯片上合并后只做一次 atomic 累积，atomic traffic 从
+          <code>8H·N·T·(dₖ+dᵥ)</code> 降到 <code>8H·N·T·dₖ</code>。
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span class="swatch moe" style="width:14px;height:14px;border-radius:4px;"></span> 前馈子层 <span class="pill moe" style="margin-left:auto;">4 Dense + 64 MoE</span></h3>
+        <p class="card-sub">文本走有状态负载均衡路由，视觉 token 走块级专家选择</p>
+        <div class="flow">
+          <div class="block norm-b"><span class="blk-nm">RMSNorm</span><span class="blk-dim">路由分數 = sigmoid(logit) + 可学习 bias</span></div>
+          <div class="block moe-b"><span class="blk-nm">Router：Top-4 选专家</span><span class="blk-dim">384 routed + 1 shared · 门控用无 bias 分重归一化</span></div>
+          <div class="block moe-b"><span class="blk-nm">选中专家 FFN（SwiGLU 类）</span><span class="blk-dim">h=7,168 · intermediate f=5,120 · block-scaled FP4</span></div>
+          <div class="block moe-b"><span class="blk-nm">加权求和 + 共享专家输出</span><span class="blk-dim">shared expert 每 token 常驻激活 · FP8 线性层</span></div>
+        </div>
+        <div class="residual">
+          文本路由的 bias 由有符号失衡计数器调节（同向连续失衡则加大步长）；视觉段内每个专家独立选亲和度最高的
+          c 个 token（block-wise expert-choice），且视觉 token 不进文本负载统计，防止图文分布互相扰动。
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Vision ============ -->
+  <section>
+    <h2>视觉通路：32 层 ViT + 3D RoPE + 2×2 时空压缩</h2>
+    <p class="sec-desc">
+      视觉塔约 <strong>631M 参数</strong>，沿用 ViT-H 主干维度，先按 CoCa 框架（对比学习 + 自回归 captioning）预训练，
+      接入 M4 时只迁移 ViT 权重、projector 从零初始化，联合训练学习率为 LLM 的十分之一。
+    </p>
+    <div class="dia">
+      <div class="dia-row">
+        <div class="dia-box vis-bx">
+          <div class="db-nm">① 动态分辨率输入</div>
+          <div class="db-dim">高/宽对齐到 28 的倍数 · 保长宽比 · 帧两两配对（静态图复制两份）</div>
+        </div>
+        <div class="dia-arrow">→</div>
+        <div class="dia-box vis-bx">
+          <div class="db-nm">② 2×14×14 时空 patch</div>
+          <div class="db-dim">等价 kernel/stride = 2×14×14 的 3D 卷积 · 无绝对位置嵌入、无 class token</div>
+        </div>
+        <div class="dia-arrow">→</div>
+        <div class="dia-box vis-bx">
+          <div class="db-nm">③ 32 层 ViT（head 80 维）</div>
+          <div class="db-dim">GELU FFN · pre-LN · 子层残差 · 段内双向注意力 · 3D RoPE（t/h/w 各 26 旋转维 + 22 不变）</div>
+        </div>
+        <div class="dia-arrow">→</div>
+        <div class="dia-box vis-bx">
+          <div class="db-nm">④ 2×2 合并投影</div>
+          <div class="db-dim">MLP_proj + MLP_merge · 每个 embedding 对应 28×28 区域 · 图像压缩 4×、视频帧对 8×</div>
+        </div>
+      </div>
+      <div class="dia-note">
+        每个 visual segment 最多 4 个 compressed frame（对应最多 8 个采样帧），段边界显式打包、跨段不可见；
+        融合后的视觉 token 填入 placeholder 与文本交错，decoder 对全序列施加统一 1D RoPE（时间索引在段边界重置）。
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ MoE ============ -->
+  <section>
+    <h2>MoE 前馈：384 个路由专家，每 token 只点 4 个</h2>
+    <p class="sec-desc">
+      384 个路由专家 + 1 个共享专家，top-4 路由；专家线性层以 block-scaled FP4 存储（一维分块、无随机 Hadamard 变换）。
+      下图每个小格是一个专家，高亮的 4 个代表当前 token 实际激活的路由专家，另外共享专家始终参与。
+    </p>
+    <div class="moe-dia">
+      <div class="moe-row">
+        <div class="moe-box" style="flex:0 0 130px;"><div class="mb-nm">Hidden</div><div class="mb-dim">7,168</div></div>
+        <div class="moe-box gate"><div class="mb-nm">Router / Gate</div><div class="mb-dim">sigmoid 亲和度 + 有状态均衡 bias · Top-4 · 无 bias 分重归一化门控</div></div>
+      </div>
+      <div class="moe-experts" id="expChips"></div>
+      <div class="moe-row">
+        <div class="moe-box expert"><div class="mb-nm">4 个选中的路由专家</div><div class="mb-dim">384 专家 · intermediate 5,120 · FP4 · 加权求和</div></div>
+        <div class="moe-box shared" style="flex:0 0 200px;"><div class="mb-nm">1 个共享专家（常驻）</div><div class="mb-dim">每 token 必激活 · FP8</div></div>
+      </div>
+      <div class="moe-note">
+        文本 token 与视觉 token 的路由机制不同：文本走 Top-4 + 有状态负载均衡；视觉段走 block-wise expert-choice，
+        每专家在段内选 <code>c = ⌈k·|B|/E⌉</code> 个最高亲和度 token，同时限住视觉负载并避免因果泄漏。
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ MFlashKV ============ -->
+  <section>
+    <h2>MFlashKV：KV Cache 的 HBM–SSD 两级层次（无 host DRAM 层）</h2>
+    <p class="sec-desc">
+      MSA2 的 lookahead 让第 n 层在第 n−2 层就确定真实读取集合，MFlashKV 据此把冷 KV 直接放到 SSD：
+      索引常驻 HBM、热块进全局 LRU 池、冷历史按 4 KiB 页放 NVMe，GPU 经链式 RDMA 直接发起 I/O，两端都没有 CPU 轮询。
+      下表与数字出自配套论文 arXiv:2612.09588。
+    </p>
+    <div class="dia">
+      <div class="tiers">
+        <div class="tier hbm">
+          <div><div class="t-nm">GPU HBM</div><div class="t-sub">模型权重 + 热数据</div></div>
+          <ul>
+            <li>全量压缩 <strong>index keys</strong>：FP4 + Softmax Pool，摊到 <code>18 B/token/层</code>（一个 16-token 块的索引 4,096 B → 288 B，14.2× 缩减），常驻不出 HBM</li>
+            <li>pinned sink/local 尾块、第 0–1 层 KV，以及一个跨层跨请求共享的 <strong>exact-LRU 全局池</strong>（由 prefill 选择预热）</li>
+          </ul>
+        </div>
+        <div class="tier dram">
+          <div><div class="t-nm">Host DRAM</div><div class="t-sub">明确不作为 KV 层</div></div>
+          <ul>
+            <li>只暴露注册过的 NVMe 队列（SQ/CQ、doorbell）与有限 staging slot，不承担 KV 缓存容量</li>
+          </ul>
+        </div>
+        <div class="tier ssd">
+          <div><div class="t-nm">分离式 NVMe SSD 池</div><div class="t-sub">完整 FP8 KV 历史 · PB 级</div></div>
+          <ul>
+            <li>共享 FP8 KV：每 token 一个 256 维向量 = 256 B；<code>16 token × 256 维 × 1 B = 4,096 B = 一个 4 KiB 页</code>，一次 miss 恰好一次页读，零 read amplification</li>
+            <li>GPU 驱动的链式单边 RDMA 写直达 NVMe（submission / completion kernel 分离），远端批量 64 块 P50 仅 137 µs，摊到每块 2.1 µs</li>
+          </ul>
+        </div>
+      </div>
+      <div class="dia-grid">
+        <div class="mini-fact"><div class="mf-k">对比 Janus</div><div class="mf-v">1.5–1.8× 吞吐</div><div class="mf-d">中位 TPOT 降低 48–52%；消融条件下 Janus 预测读约占其读取字节 70%</div></div>
+        <div class="mini-fact"><div class="mf-k">超 HBM 容量（1152 会话）</div><div class="mf-v">47.6K tok/s</div><div class="mf-d">MFlashKV read stall 0.8%，All-HBM 崩到 2.1K（HiCache 仍 38.6K）；768 会话时 stall 1.7% vs Janus 23.4%</div></div>
+        <div class="mini-fact"><div class="mf-k">同 batch 精度</div><div class="mf-v">95.1–97.5%</div><div class="mf-d">相对 all-HBM 的吞吐；选块/读盘 28–31 ms 几乎全被计算掩盖</div></div>
+        <div class="mini-fact"><div class="mf-k">模型质量</div><div class="mf-v">≈ 无损</div><div class="mf-d">mid-training 切换约 420B token 恢复；SFT 后 AIME/MMMU-Pro 偏离 −0.49~+1.13pp</div></div>
+      </div>
+      <div class="dia-note">
+        生产测试床：32 块低延迟 NVMe 跨 4 节点、RoCEv2 网络；DeepSWE  trace 平均 prompt 114.4K token。
+        5 层 DSpark 草稿每步拟 7 个 token、接受概率 0.8、平均落 4.16 token/step。
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ Config table + callouts ============ -->
+  <section class="two-col">
+    <div>
+      <h2>配置参数明细（技术报告口径）</h2>
+      <p class="sec-desc">
+        全部来自 arXiv:2612.11484 正文（§2 架构、§4.2 训练配置）与 arXiv:2612.09588；
+        报告未披露的项（如词表大小）明确留空，不做推测。
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>分组</th><th>参数</th><th style="text-align:right;">值</th></tr></thead>
+          <tbody id="cfgBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="callout off">
+        <strong>发布与供给形态</strong><br/>
+        2026-12-03 上线 API、MiniMax Code 与 M Plan；模型 ID <code>MiniMax-M4</code>（阿里云百炼为 <code>MiniMax/MiniMax-M4</code>）。
+        国内 ¥5 / ¥20 / 缓存 ¥0.3，海外 $0.80 / $3.10 / $0.05（每百万 token）。权重官方称完成安全评测后"未来几周内"开放；
+        因高风险密码分析能力，公开版弱化网安能力，另向合规机构提供专属 Cyber 版本。
+      </div>
+      <div class="callout msa2">
+        <strong>QAT：FP4 专家 + FP8 注意力</strong><br/>
+        从 1M-token mid-training 阶段起量化感知训练，训练前向、RL rollout、推理部署同一套方案：
+        routed 专家与 indexer 的 Q/K 用 block-scaled FP4；注意力投影、共享专家等非 routed 线性用 FP8；
+        稀疏注意力 QKV 为 FP8 E4M3 且不做 block scaling。RL 训练也在 FP4 下进行（保留 FP32 master weights）。
+      </div>
+      <div class="callout draft">
+        <strong>DSpark 草稿模型与投机解码</strong><br/>
+        预训练阶段先挂单个 MTP 模块（沿用 MiniMax-M2 设计）加速收敛；1M 长上下文阶段起替换为 5 层 Dense 的 DSpark，
+        联合训练贯穿全部 post-training，其 loss 梯度不回传主模型（参照 DeepSeek-V4.1-Flash 做法）。
+      </div>
+      <div class="callout ssd">
+        <strong>国产超节点上的推理效率</strong><br/>
+        昇腾 950DT 规格（TR Fig.1 图注）：HBM 容量与带宽均为 GB300 的 0.50×、FP4 峰值算力 0.13×；
+        FP8 0.20× 为 Fig.1(b) 图内读数（正文无文字出处）。在 100 tps/user 限速下 M4 单芯片解码吞吐达
+        1,589 tps/chip（GB200/GB300 基线援引第三方 SemiAnalysis，非同场复测）。另适配平头哥真武 M890 超节点；
+        工程手段含 speculative online softmax（kernel +10%）、indexer 独立部署（延迟 −10%、吞吐损 &lt;2%）、TP GEMM 融合（−8%）、
+        Attention-FFN 分离与 Fast MegaEngine persistent kernel。
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div><strong>来源：</strong></div>
+    <div>① 《MiniMax-M4: Scaling Model Intelligence Under Compute Constraints》arXiv:2612.11484v1（2026-12-07，CC BY 4.0）：§2 架构（MSA2/ViT/MoE/QAT/Draft）、§3 基础设施、§4.2 模型配置、§5–6 训练与评测；</div>
+    <div>② 《MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving》arXiv:2612.09588v1（2026-12-06）：HBM–SSD 层次、4 KiB 页对齐、GPU 驱动 RDMA I/O 与全部 serving 评测；</div>
+    <div>③ 官方仓库 github.com/MiniMax-AI/MiniMax-M4（README 原话 "We will release the weights soon."，截至 2026-12-15 无权重、无 LICENSE）；</div>
+    <div>④ MiniMax 官方发布博客 minimax.cn/blog/m4：API 定价、950DT 对比口径、五档思考深度与权重时间表。</div>
+    <div style="margin-top:8px;">本页为结构机制可视化，所有数字以上述论文原文为准；权重发布后将与 <code>config.json</code> 交叉核验并修订。色块采用经 CVD 校验的分类调色板。</div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------- theme ---------- */
+  var root = document.documentElement;
+  var btn = document.getElementById("themeBtn");
+  var icon = document.getElementById("themeIcon");
+  var label = document.getElementById("themeLabel");
+  function applyTheme(t) {
+    root.setAttribute("data-theme", t);
+    icon.textContent = t === "dark" ? "☀️" : "🌙";
+    label.textContent = t === "dark" ? "浅色" : "深色";
+    try { localStorage.setItem("minimaxviz-theme", t); } catch (e) {}
+  }
+  var saved = null;
+  try { saved = localStorage.getItem("minimaxviz-theme"); } catch (e) {}
+  if (saved) { applyTheme(saved); }
+  else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) { applyTheme("dark"); }
+  btn.addEventListener("click", function () {
+    var cur = root.getAttribute("data-theme") ||
+      (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    applyTheme(cur === "dark" ? "light" : "dark");
+  });
+
+  /* ---------- 68-layer strip: layers 0-3 dense FFN, 4-67 MoE; all MSA2; 0-1 no lookahead ---------- */
+  var N_LAYERS = 68, PER_GROUP = 8;
+  var groupsEl = document.getElementById("groups");
+  var html = "";
+  for (var g = 0; g < N_LAYERS / PER_GROUP; g++) {
+    html += '<div class="group">';
+    for (var p = 0; p < PER_GROUP; p++) {
+      var idx = g * PER_GROUP + p;
+      var cls = idx < 4 ? "dense" : "moe";
+      var noLa = idx < 2 ? '<span class="nola">×</span>' : "";
+      html += '<div class="cell ' + cls + '" tabindex="0" role="button" data-idx="' + idx +
+        '" data-type="' + cls + '" aria-label="第 ' + idx + ' 层">' + noLa +
+        '<span class="glabel">' + idx + '</span></div>';
+    }
+    html += '</div>';
+  }
+  groupsEl.innerHTML = html;
+
+  var ldTitle = document.getElementById("ldTitle");
+  var ldType = document.getElementById("ldType");
+  var ldFfn = document.getElementById("ldFfn");
+  var ldCache = document.getElementById("ldCache");
+  var activeCell = null;
+
+  function showLayer(i, type) {
+    if (activeCell) activeCell.classList.remove("active");
+    activeCell = groupsEl.querySelector('.cell[data-idx="' + i + '"]');
+    if (activeCell) activeCell.classList.add("active");
+    var noLookahead = i < 2;
+    ldTitle.textContent = "第 " + i + " 层（共 68 层，0 起编号）" + (noLookahead ? " · 无 lookahead" : "");
+    ldType.innerHTML = '<span class="pill msa2">MSA2 稀疏注意力</span> 128Q/1KV · head_dim 256 · 块 16 · top-128 块（2,048 token）' +
+      (noLookahead ? '；<strong>前两层省略 indexer lookahead</strong>，索引器回退本层 RMSNorm 输入选块'
+                   : '；indexer 用第 ' + (i - 2) + ' 层的 pre-MoE 状态提前选块（lookahead m=2）');
+    if (type === "dense") {
+      ldFfn.innerHTML = '<span class="pill dense">Dense FFN</span> 仅第 0–3 层使用；所有 token 走同一前馈，不做专家路由。';
+    } else {
+      ldFfn.innerHTML = '<span class="pill moe">MoE FFN</span> 384 路由专家 top-4 + 1 共享专家；h=7,168 / f=5,120；专家权重 block-scaled FP4。';
+    }
+    ldCache.innerHTML = '每 token 只缓存一个 256 维共享 KV 向量（FP8 下 256 B）；16-token 块 = 4 KiB SSD 页，' +
+      '冷块经 MFlashKV 卸载 NVMe，热块留 HBM 全局 LRU 池；index key 另以 FP4 压缩态常驻 HBM。';
+  }
+  groupsEl.addEventListener("mouseover", function (e) {
+    var c = e.target.closest(".cell"); if (c) showLayer(+c.dataset.idx, c.dataset.type);
+  });
+  groupsEl.addEventListener("focusin", function (e) {
+    var c = e.target.closest(".cell"); if (c) showLayer(+c.dataset.idx, c.dataset.type);
+  });
+  groupsEl.addEventListener("click", function (e) {
+    var c = e.target.closest(".cell"); if (c) showLayer(+c.dataset.idx, c.dataset.type);
+  });
+  showLayer(0, "dense");
+
+  /* ---------- MoE expert chips: 384 experts, top-4 highlighted ---------- */
+  var N_EXP = 384, TOPK = 4;
+  var expEl = document.getElementById("expChips");
+  var chips = "";
+  for (var e = 0; e < N_EXP; e++) {
+    chips += '<div class="exp-chip' + (e < TOPK ? ' on' : '') + '" title="专家 ' + e + '">' + e + '</div>';
+  }
+  expEl.innerHTML = chips;
+
+  /* ---------- config table ---------- */
+  var rows = [
+    ["发布","发布日期 / 供给形态","2026-12-03 · API 已上线，权重即将开放","off"],
+    ["参数","总参数","2.74T（2.74 万亿）","off"],
+    ["参数","每 token 激活参数","66B","off"],
+    ["长度","上下文窗口","1,000,000 (1M) tokens","off"],
+    ["模态","输入模态","文本 / 图像 / 视频（原生多模态）","vis"],
+    ["主干","总层数","68 层（第 0–3 层 Dense，第 4–67 层 MoE）","dense"],
+    ["主干","hidden_size","7,168","neu"],
+    ["注意力","注意力类型","68 层全部 MSA2（双分支稀疏）","msa2"],
+    ["MSA2 Main","Q / KV 头 · head_dim","128 / 1（Shared-KV MQA）· 256","msa2"],
+    ["MSA2 Main","块大小 / 选择数","16 token × top-128 块 = 2,048 token","msa2"],
+    ["MSA2 Index","Q / key 头 · head_dim","16 / 1 · 128","idx"],
+    ["MSA2 Index","索引压缩 / lookahead","4× Softmax Pool · m=2（前 2 层省略）","idx"],
+    ["位置编码","RoPE","partial 64/256 维；V 取 192 非旋转维；YaRN 扩 1M","msa2"],
+    ["MoE","路由专家 / top-k","384 / 4 + 1 共享专家","moe"],
+    ["MoE","专家 hidden / intermediate","7,168 / 5,120 · block-scaled FP4","moe"],
+    ["MoE","视觉路由","block-wise expert-choice（段内每专家选 c 个 token）","moe"],
+    ["视觉","ViT 参数量 / 层数","约 631M · 32 层（ViT-H 维度，head 80）","vis"],
+    ["视觉","patch / 压缩","2×14×14 时空 patch · 3D RoPE · 2×2 merge（4×/8×）","vis"],
+    ["量化","QAT 方案","专家+indexer FP4；非 routed 线性与 QKV FP8 E4M3","neu"],
+    ["草稿","投机解码","MTP → 5 层 Dense DSpark（梯度不回传主模型）","draft"],
+    ["存储","MFlashKV 层次","HBM（FP4 索引+LRU 热块）+ SSD（FP8 KV，无 DRAM 层）","ssd"],
+    ["存储","页对齐","16×256×1B = 4 KiB = 1 SSD 页 / miss","ssd"],
+    ["优化器","Muon + AdamW 分工","Muon 更新 2D 权重；AdamW 更新 embedding/norm/LM head","neu"],
+    ["训练","预训练 / 扩展上下文","24K 起用稀疏注意力；YaRN 192K → 1M，每阶段重置 optimizer","neu"],
+    ["推理","思考深度档位","low / medium / high / xhigh / max 五档","off"],
+    ["词表","vocab_size","技术报告未披露","neu"]
+  ];
+  var dc = {
+    off: "var(--official)", msa2: "var(--msa2)", moe: "var(--moe)", dense: "var(--dense)",
+    vis: "var(--vis)", idx: "var(--idx)", ssd: "var(--ssd)", draft: "var(--draft)", neu: "var(--neutral)"
+  };
+  var tb = document.getElementById("cfgBody");
+  var th = "";
+  rows.forEach(function (r) {
+    th += '<tr><td><span class="cat-dot" style="background:' + dc[r[3]] + '"></span>' + r[0] +
+      '</td><td class="code">' + r[1] + '</td><td class="val">' + r[2] + '</td></tr>';
+  });
+  tb.innerHTML = th;
+})();
+</script>
+</body>
+</html>
