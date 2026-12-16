@@ -1,0 +1,53 @@
+---
+// M4 第三篇图3：MSynth 任务生产线——标准管线 + 三个定向来源 → Mill 验证闭环 → RL 训练池
+---
+<figure>
+  <svg viewBox="0 0 640 340" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">MSynth：任务不是手写出的，是「挖掘 + 定向补洞 + 自动打磨」量产的</text>
+
+      {/* 左：四个来源 */}
+      <text x="120" y="58" font-size="11" font-weight="bold" fill="#334155" text-anchor="middle">任务候选来源</text>
+      {[
+        { y: 72, t: 'Standard Pipeline', d: '真实仓库 / PR 大规模挖掘' },
+        { y: 126, t: '弱项类别合成', d: '按 taxonomy 定向补覆盖' },
+        { y: 180, t: '线上失败模式挖掘', d: '从脱敏轨迹抽象 pattern' },
+        { y: 234, t: '工作区快照回放', d: '还原依赖树与构建状态' },
+      ].map((b) => (
+        <g>
+          <rect x="28" y={b.y} width="184" height="46" rx="7" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.3"></rect>
+          <text x="120" y={b.y + 18} font-size="10.5" font-weight="bold" fill="#0a5f78" text-anchor="middle">{b.t}</text>
+          <text x="120" y={b.y + 34} font-size="9" fill="#5b7a86" text-anchor="middle">{b.d}</text>
+        </g>
+      ))}
+
+      {/* 箭头汇聚到 Mill */}
+      <path d="M 212 95 L 250 95 L 250 160 L 268 160" fill="none" stroke="#94a3b8" stroke-width="1.4"></path>
+      <path d="M 212 149 L 250 149 L 250 160 L 268 160" fill="none" stroke="#94a3b8" stroke-width="1.4"></path>
+      <path d="M 212 203 L 250 203 L 250 172 L 268 172" fill="none" stroke="#94a3b8" stroke-width="1.4"></path>
+      <path d="M 212 257 L 250 257 L 250 184 L 268 184" fill="none" stroke="#94a3b8" stroke-width="1.4"></path>
+
+      {/* 中：Mill */}
+      <rect x="254" y="106" width="208" height="150" rx="10" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.6"></rect>
+      <text x="358" y="130" font-size="12.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">Mill 自动精修闭环</text>
+      {['Author：写替代解 + 陷阱', 'Mechanical：参考解可复现、no-op 失败', 'Blind Rollout：盲跑 + Reviewer 分类', '状态：clean / usable /', 'disputed / unsolvable'].map((t, i) => (
+        <text x="358" y={154 + i * 19} font-size="9.2" fill="#8a6420" text-anchor="middle">{t}</text>
+      ))}
+
+      {/* 右：RL pool */}
+      <path d="M 462 176 L 486 176" stroke="#0f9d68" stroke-width="1.8" marker-end="url(#arrM4)"></path>
+      <defs><marker id="arrM4" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#0f9d68"></path></marker></defs>
+      <rect x="490" y="132" width="124" height="88" rx="9" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.6"></rect>
+      <text x="552" y="160" font-size="12" font-weight="bold" fill="#0a7a50" text-anchor="middle">进入 RL 训练池</text>
+      <text x="552" y="180" font-size="9.3" fill="#0a7a50" text-anchor="middle">统一 Harbor 格式</text>
+      <text x="552" y="196" font-size="9.3" fill="#0a7a50" text-anchor="middle">(Query, World,</text>
+      <text x="552" y="210" font-size="9.3" fill="#0a7a50" text-anchor="middle">Verifier)</text>
+
+      {/* 失败回流 */}
+      <path d="M 358 256 L 358 286 L 120 286 L 120 282" fill="none" stroke="#e67e7e" stroke-width="1.3" stroke-dasharray="5 4"></path>
+      <text x="240" y="304" font-size="9.5" fill="#b14a4a" text-anchor="middle">失败信号回流到定向管线；targeted 任务与标准池 co-train，避免分布偏移</text>
+
+      <text x="320" y="328" font-size="10.5" fill="#5b7a86" text-anchor="middle">take-away：Verifier 在 rollout 时对策略严格隐藏，评分靠可执行断言 / 测试 / rubric（TR §6.1）</text>
+    </g>
+  </svg>
+</figure>

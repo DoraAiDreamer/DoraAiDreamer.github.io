@@ -1,0 +1,246 @@
+---
+title: "MiniMax-M4 拆解（二）：把 KV Cache 放进 SSD——MFlashKV 的模型-存储协同设计"
+subtitle: "4 KiB 页对齐、两层 lookahead 预取、GPU 驱动 RDMA，以及昇腾超节点上的推理工程"
+date: 2026-12-15
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "大模型"
+  - "KV Cache"
+  - "MFlashKV"
+  - "SSD"
+  - "推理系统"
+  - "昇腾"
+---
+
+import Expand from "../../components/Expand.astro";
+import M4SsdPainFigure from "../../components/M4SsdPainFigure.astro";
+import M4TierFigure from "../../components/M4TierFigure.astro";
+import M4PageAlignFigure from "../../components/M4PageAlignFigure.astro";
+import M4IoTimelineFigure from "../../components/M4IoTimelineFigure.astro";
+import M4ServingBenchFigure from "../../components/M4ServingBenchFigure.astro";
+import M4SupernodeFigure from "../../components/M4SupernodeFigure.astro";
+
+[第一篇](/blog/minimax-m4-1-msa2稀疏注意力与moe架构/)讲清了 MSA2 怎样把单 token KV 压到约 17 KiB。本文回答紧接着的工程问题：一条 1M 序列仍有 17.4 GB 全量脚印，上千个长会话聚合成几十 TB，HBM 装不下怎么办？MiniMax 的答案是配套系统 MFlashKV（arXiv:2612.09588）——把冷 KV 直接放到 SSD，且不牺牲延迟。
+
+> 权重状态（2026-12-15 核实）：M4 权重尚未发布，本文系统数字均出自技术报告（arXiv:2612.11484）§3 与 MFlashKV 论文（arXiv:2612.09588）。
+
+为方便跳读，先给三行定义卡：**16-token 块**是 MSA2 的选择与读写单位；**lookahead** 指第 n 层借用第 n−2 层状态提前两层选块；**256 B 共享向量**是每个 token 在 FP8 下的一份 KV（详见第一篇）。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **LRU**：最久没被访问的数据先淘汰；exact-LRU 指不做近似计数的精确淘汰。
+- **read amplification（读放大）**：只想读少量数据，存储层却被迫搬整整一个页的多余字节。
+- **TPOT**：每输出 token 的延迟（time per output token），论文只报中位数、不报均值。
+- **RDMA**：网卡直接访问远端内存、不经过对方 CPU 的高速网络传输。
+- **persistent kernel**：启动后常驻 GPU、在步内链式接力的内核，省掉反复启动开销。
+- **read stall**：计算停下来等 KV 读取的时间占比。
+
+</Expand>
+
+## 1. 钩子：agent 时代的 KV 是甩不掉的历史
+
+本节先算三组可以自己验证的账。
+
+**第一组是页大小。** 第一篇说过每个 token 存一个 256 维 FP8 向量（每维 1 字节，即 256 B），MSA2 的块大小是 16 个 token：
+
+$$
+16\ \text{token}\times 256\ \text{维}\times 1\ \text{B}=4{,}096\ \text{B}=4\ \text{KiB}
+$$
+
+一个块恰好等于一个 SSD 物理页。反过来看读放大：如果只想读单条 256 B 的 KV，SSD 仍要按整页传输，浪费 $1-256/4096=93.75\%$ 的字节。
+
+**第二组是延迟。** MFlashKV 实测：远程读取单个块的 P50 延迟是 65.6 µs，64 个块批量读取是 137 µs（摊到每块仅 2.1 µs）；而一个 decode 层的计算时间约 812 µs。单块读就远小于一层计算，批量读更藏得下。但要补一个关键反例：16 个块如果**串行**读取要 802.1 µs，几乎等于一整层时间——这正说明为什么必须批量提交、必须提前发起，而不是临时一块一块等。
+
+**第三组是容量。** 论文用的生产 trace（DeepSWE 编程 agent）平均 prompt 长 114.4K token，其中 113.8K 是历史，读者可以自己算出 99.5% 都是甩不掉的历史上下文。中位会话的 KV 有 5.48 GB；一个两节点 serving 单元要承载 1,700–4,000 个会话，合计 9.4–21.9 TB，是其 4 TB DRAM 的 2.4–5.5 倍。
+
+先记住这三组数，为什么读盘能被完全掩盖，第 5 节兑现。
+
+<M4SsdPainFigure />
+
+*图 1：只用 HBM 装 KV，会话数超过显存容量后吞吐断崖；本图只展示问题，恢复曲线在第 7 节。数字出自 MF §8.2。*
+
+## 2. 两条老路为什么不够
+
+把冷 KV 挪出 HBM 有两种现成思路，MFlashKV 论文论证了它们各自的瓶颈。
+
+第一条是放到主机 DRAM。DRAM 成本约为 SSD 的两倍，而且前面算过，数千会话的容量需求是 DRAM 的数倍，加一层 DRAM 仍然不够。
+
+第二条是预测式预取，代表系统是 Janus。它训练一个预测器，猜测即将需要的 KV 并提前读取。问题是猜测会错：消融条件下（64 req/rank、114K 会话、512 step），Janus 的预测读取约占其读取字节的 70%，这些白跑的读取还和模型 kernel 抢资源，8K 配额时 attention 耗时变成 1.5 倍、MoE kernel 1.3 倍。
+
+这里要补一个选型公平性的围栏。Janus 是 **training-free**（无需训练）方案，可以直接套在现成模型上，但在 M4 这类稀疏架构上预测器召回天然吃亏（最差层漏选率 47–54%）；而 MFlashKV 的 lookahead 不是免费的——它需要两阶段继续训练、约 420B token 才把模型质量恢复回来。所以 1.5–1.8 倍的吞吐优势并没有内化这笔适配与重新训练成本，落地时这是一次性投入门槛。
+
+MFlashKV 的关键洞察，是把「KV 选择时机」变成一个模型设计选择：第一篇的 indexer lookahead 直接产出注意力真实消费的块集合，没有预测、也就没有纠错读取。
+
+## 3. 两级层次：HBM 放什么、SSD 放什么
+
+先打个比方。HBM 像办公桌，SSD 像地下库房，常规设计会在楼层中间设一个储藏室（host DRAM）。储藏室之所以必要，是因为跑一趟库房太慢；MFlashKV 靠两样东西让储藏室变得多余：提前两天下好的领料单（lookahead），和一部直达电梯（GPU 驱动的 RDMA，不经前台 CPU）。
+
+围栏要讲清楚：这是把站内仓库比喻抽象成两级；SSD 不是人工随机取货，而是批量的 4 KiB 页读；而且砍掉 DRAM 层有前提——SSD 盘数够多、并发够高，单盘低并发场景逼近不了带宽天花板（第 9 节展开）。
+
+<M4TierFigure />
+
+*图 2：HBM–SSD 两级层次，host DRAM 明确不承担 KV 缓存，只留 NVMe 队列。*
+
+规范的分工是这样。**HBM** 里放三类：模型权重、全量压缩索引（FP4 加 Softmax Pool，摊到 18 B/token/层，一个 16-token 块的索引从 4,096 B 压到 288 B，缩减 14.2 倍，常驻不出 HBM）、以及热数据（pinned 尾块、第 0–1 层 KV、一个跨层跨请求共享的 exact-LRU 全局池）。**SSD** 里放完整的 FP8 KV 历史（每 token 256 B），构成 PB 级容量——注意 PB 是上千会话的聚合容量，不是单机需求，单会话始终是 GB 级。主机 DRAM 只保留注册过的 NVMe 队列与有限的 staging slot。
+
+## 4. 4 KiB 页对齐：模型结构长出来的存储格式
+
+第 1 节那笔 4,096 B 的账不是巧合，而是整个协同设计的枢纽。
+
+<M4PageAlignFigure />
+
+*图 3：8-bit KV、head_dim 256、块大小 16 三个模型参数，让一个块天然等于一个 SSD 页。*
+
+因为一个 16-token 块在 FP8 下恰好 4 KiB，于是四个单位天然对齐：**一个块 = 一个 SSD 页 = 一个 HBM slot = 一次 miss 一次页读**，读放大为零。工程上还把 16-bit 的块 ID 和一个保序的 16-bit FP16 分数打包成单个 32-bit key，一次整数比较就能同时比块号和分数，支持高效的 subgroup 归约。1M 上下文共有 65,536 个候选块，正好用 16 bit 编完。
+
+这也回扣了第一篇的问题：MSA2 为什么把块大小定在 16 而不是更细。块再小就无法填满一个 SSD 页、产生读放大，块再大则选择粒度变粗——16 是让稀疏选择单位与 SSD 物理页、HBM slot 三者对齐的那个值。
+
+## 5. GPU 驱动的 I/O 引擎与 lookahead 调度
+
+数据在 SSD 上，谁去取？MFlashKV 不让 CPU 参与数据路径。每个 GPU 在它访问的 SSD 上拥有专用的 NVMe 提交队列与完成队列，通过链式单边 RDMA 写直接下达读取命令，提交内核与完成内核分离，没有常驻的 CPU 轮询进程；CPU 只在初始化、注册、恢复时介入。
+
+<Expand title="展开：一次 GPU 驱动读取的协议细节">
+
+提交内核为每个 miss 构造一个 64 字节的 NVMe 命令（起始 LBA 加 staging 地址），post 一条 RDMA 链：写提交队列尾部 → 8 字节 readback → 围栏式写 doorbell，随后立即返回不轮询。完成内核读完成队列，按命令 ID 与状态匹配，把页从 staging 搬进预留的 HBM slot，再写完成队列 doorbell 回收。写路径复用同一协议、走低优先级队列并带 FUA，尾块留在 HBM。
+
+</Expand>
+
+光有快 I/O 还不够，关键是让 I/O 不在关键路径上。第一篇的 lookahead 在这里兑现：第 n 层的索引器在第 n−2 层就选好了块，于是索引选块可以藏进第 n−2 层的 MoE 时间，SSD 取块可以藏进第 n−1 层的整层时间。
+
+<M4IoTimelineFigure />
+
+*图 4：选块与读盘被掩盖在前两层计算之后；时序预算是充分非必要条件，一侧有余量可补另一侧。*
+
+论文给出的时序预算是 $T_{sel}\le T_{MoE}(\ell-2)$、$T_{fetch}\le T_{layer}(\ell-1)$，并明确这是充分非必要条件——一边的余量可以补另一边。实测每步 28–31 ms 的选择与读盘工作，最终只暴露 2.2–2.4 ms。技术报告称这个窗口为「两个 MoE block 加一个 attention block」，MFlashKV 论文称 1.5-layer window，是同一段时间预算的两种记账。
+
+## 6. Cache Planner：全局 LRU 与预热
+
+HBM 里的热数据池怎么管理？MFlashKV 用一个跨层、跨请求共享的 exact-LRU 全局池，而不是给每层单独分区。
+
+为什么池化更省？per-layer 分区必须能容纳单层最多的 16.4K token，而池化方案因为任意时刻只有两层在途，平均每层只需 0.7K token。在 8K 配额下，per-layer 方案会在 85% 的生产 trace 上溢出，池化方案仍稳定在基线的 8% 以内。全局池还让最差层命中率从 85.2% 升到 89.3%，而无限缓存的谷底也只有 91.5%（部分层首访必然 miss）。
+
+冷启动预热有三个不同方案，数字要分开记，不能混：
+
+- 冷启动不预热时，单请求整轮平均命中率只有 81.6%，稳态才到 91.5%。
+- **512-token union 预热**：step-1 命中率 84%、step-2 达 90%（预载量封顶 512 MiB）。
+- **完整 512-tail**：把整轮平均命中率从 81.6% 抬到 90.5%，decode 阶段 SSD 读取减少 25%，代价是每请求 512 MiB 的 GPU 间 RDMA 传输。
+- **16-token tail**：更轻量，step-1 命中率即达 61%，而总传输字节仅增加 4%。
+
+配额也有悬崖：当 HBM 配额低于每步实际需要的 294–311 个不同块后，step time 会膨胀 3.8–5.6 倍；但在那之前，配额从 64K 降到 12K，读取量虽涨 6 倍，step time 最多只升 1.7%，说明系统对配额压缩相当鲁棒。
+
+## 7. 实测：两套实验分开看
+
+MFlashKV 的评测要严格区分两类实验，否则会把不同口径的数字错配。
+
+**实验 A：固定 batch 的对比（论文 Fig.14a）。** 在固定 requests/rank 下，MFlashKV 达到 all-HBM 吞吐的 95.1–97.5%；batch=128 时甚至比 DRAM 变体高 15.5%，因为 DRAM 已经放不下这个 batch。
+
+**实验 B：固定会话数的负载扫描（Fig.13 与 §8.2）。** 768 会话时 KV 仍 fits HBM，MFlashKV 达到 all-HBM 的 99.3%（38.5K vs 38.8K tok/s）；当会话增到 1,152、超过 HBM 容量后，差距才拉开。
+
+<M4ServingBenchFigure />
+
+*图 5：1,152 会话超 HBM 容量后三方案吞吐；测试床与 SLO 条件标注于图下，MF 全文未披露 GPU 型号。*
+
+在 1,152 会话这个点上：All-HBM 崩到 2.1K tok/s（历史被逐出后下一轮重算，prefill 被打满）；HBM+DRAM 的 HiCache 仍有 38.6K，并没有崩；MFlashKV 达 47.6K。read stall 也要归位到各自负载：768 会话时 MFlashKV 是 1.7%、同场 Janus 高达 23.4%；1,152 会话时 MFlashKV 降到 0.8%，1,920 会话进一步降到 0.2%——batch 越大，可掩盖的窗口越宽。
+
+这些吞吐数字都有一个 SLO 前提：它们是「中位 TPOT ≤20ms 或 ≤25ms」目标下能持续的最高吞吐，负载是 closed-loop 回放 429 个 DeepSWE 会话的 10 个副本、共 51,225 个请求，所有系统共用 90% HBM 预算。论文只用中位 TPOT、没有均值。综合来看，MFlashKV 相对 Janus 吞吐高 1.5–1.8 倍、中位 TPOT 低 48–52%。
+
+模型质量方面，mid-training 阶段切换到 lookahead 后约 420B token 恢复（matched-batch loss 仅差 0.002）；SFT 后 AIME、MMMU-Pro 相对基线偏离 −0.49 到 +1.13 个百分点，DeepSWE 还高 3.26 分。
+
+## 8. 国产超节点上的推理工程
+
+要先声明这是两个独立测试床，不能混：1,589 tps/chip 是技术报告 Fig.1 在昇腾上的测试，而 32 块 NVMe、4 节点是 MFlashKV 论文的测试床，后者全文没披露 GPU 型号。
+
+昇腾 950DT 的规格（Fig.1 图注）是：HBM 容量与带宽均为 GB300 的 0.50 倍（这是合一口径，不拆成两条），FP4 峰值算力 0.13 倍；FP8 的 0.20 倍仅见于 Fig.1(b) 图内读数，正文无文字出处。就是在这样的卡上，M4 在每用户 100 tps 限速下达到单芯片 1,589 tps/chip。官方博客另称比 GB300 上的 Kimi-K3.1 高 3 倍，但这是跨硬件加跨模型的双重对比，且 Kimi 数据援引第三方 SemiAnalysis、并非同场复测，引用时要讲清这个结构。
+
+<M4SupernodeFigure />
+
+*图 6：Fast MegaEngine 把索引器剥离到专用 rank，配合常驻 kernel 与 Attention-FFN 分离。*
+
+支撑这个效率的有四件武器：speculative online softmax（假设运行最大值不更新、直接累加，失效时回退完整 online softmax，kernel 提速约 10%）；两层 indexer 独立部署到独立卡组（端到端延迟降约 10%、吞吐损失小于 2%）；TP GEMM 计算通信融合（延迟降约 8%）；以及图 6 的 Fast MegaEngine——8 路张量并行中拿 1 张卡专跑全部 68 层索引器，其余 7 卡分担 128 个 query 头，每层每 GPU 两个常驻 kernel，一步共 136 个 kernel、无 host 同步。
+
+<Expand title="展开：Attention-FFN 分离与功耗感知">
+
+decode 时注意力与 FFN 两类算子的饱和度不对称，MFlashKV 把它们拆到不同资源池（AFD），由模型与运行时协同定比例。另外整机还做功耗感知调优：动态功耗随频率的 κ 次方增长（κ>2），对投影层做 energy-centric tuning 后，多层 prefill 延迟降近 6%，且过半收益来自下游 kernel。
+
+</Expand>
+
+## 9. 边界与翻转条件
+
+MFlashKV 不是普适银弹，成立条件有四个，论文也给了局限。
+
+第一，它依赖稀疏注意力加训练好的 lookahead。说「稠密全注意力模型无法复用」是本文的机制推断而非论文结论——MFlashKV 的预取规划原语就是 MSA2 的稀疏块选择，稠密模型没有这个选择器、规划输入不存在，但论文没有做稠密模型实验，不能当成定论。
+
+第二，依赖足够的盘数与并发。1 到 8 块 SSD 带宽扩展 7.92 倍、达线性的 99%；从 8 个本地配置扩到 32 个跨节点，P50 服务延迟仅增 6.6%。生产跑队列深度 1024，微基准是 128、fio 测试是 1。论文也自述 paced 测试会「跳过错过的发射周期」，所以它只保证准入后的服务延迟，不保证可持续吞吐或确定性 deadline。
+
+第三，依赖特定 PCIe 拓扑。SSD 要挂到网卡的 PCIe switch 上、经 peer routing 绕过 CPU root complex，一台 8-GPU 服务器最多接 32 块盘。
+
+第四，也是最容易被误读的一点：**MFlashKV 卸载的是 KV，不是模型权重**，2.74T 权重仍常驻 HBM。坊间流传的「5.5 TB 部署门槛」是假设全 BF16 的算术推算（2.74T×2 字节），而 M4 原生是专家 FP4、非路由 FP8 的混合精度，真实脚印要等权重发布才知道；而且普通服务器即便插满 SSD，也没有这套低延迟 NVMe、RNIC 与 GPU 驱动 I/O 栈。
+
+## 10. 自测
+
+**Q1. 为什么一个 16-token 块恰好是一个 4 KiB SSD 页？这带来什么好处？**
+
+<Expand title="查看答案">
+
+FP8 下每 token 一个 256 维共享向量 = 256 B，16×256×1 B = 4,096 B = 4 KiB。于是一个块、一个 SSD 页、一个 HBM slot、一次 miss 一次页读四者对齐，读放大为零；也避免了只读 256 B 却搬整页、浪费 93.75% 字节的问题。
+
+</Expand>
+
+**Q2. 远程单块读 65.6 µs，为什么不会拖慢一个 812 µs 的 decode 层？**
+
+<Expand title="查看答案">
+
+因为 lookahead 提前两层选块，读盘在第 n−1 层计算时就异步发起，等第 n 层要用时数据已就绪，I/O 被掩盖在计算窗口内；而且批量读取时每块摊到仅 2.1 µs。前提是不能串行读——16 块串行要 802 µs，几乎等于一整层。
+
+</Expand>
+
+**Q3. MFlashKV 为什么明确不设 host DRAM 缓存层？**
+
+<Expand title="查看答案">
+
+lookahead 给出确定的读取集合、GPU 驱动 RDMA 提供直达 SSD 的低延迟路径，使中间缓存层变得多余；DRAM 成本约为 SSD 两倍且容量仍不足以承载数千会话。DRAM 只保留 NVMe 队列与 staging，不承担 KV 容量。
+
+</Expand>
+
+**Q4. 768 会话和 1,152 会话的 read stall 分别是多少？Janus 在哪一档对比？**
+
+<Expand title="查看答案">
+
+768 会话时 MFlashKV stall 1.7%，同场 Janus 是 23.4%；1,152 会话时 MFlashKV 降到 0.8%，1,920 会话再降到 0.2%。不能把 23.4% 安到 1,152 会话或 All-HBM 头上，它们不是同一场对比。
+
+</Expand>
+
+**Q5（辨析）. 既然 KV 能放 SSD，是不是普通服务器插满固态盘就能跑 M4？**
+
+<Expand title="查看答案">
+
+不能。MFlashKV 只卸载 KV，2.74T 模型权重仍需超节点 HBM 承载；还需要低延迟数据中心 NVMe、RNIC、GPU 驱动链式 RDMA 与专用拓扑，普通服务器没有这套 I/O 引擎。所谓 5.5TB 也是全 BF16 的推算值，原生混合精度脚印更小。
+
+</Expand>
+
+**Q6（加分）. 说 MFlashKV 相对 Janus 快 1.5–1.8 倍，落地时还要考虑什么隐藏成本？**
+
+<Expand title="查看答案">
+
+Janus 是 training-free 方案、可直接套用，而 MFlashKV 的 lookahead 需要两阶段继续训练、约 420B token 才恢复质量，这笔适配与重训成本没有包含在吞吐对比里；此外 Janus 在该架构上召回率天然吃亏，对比并不完全对等。
+
+</Expand>
+
+---
+
+## 参考资料
+
+**论文**
+
+1. MiniMax, *MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving*, 2026. [arXiv:2612.09588](https://arxiv.org/abs/2612.09588)（本文系统与实测数字主要出处）
+2. MiniMax, *MiniMax-M4: Scaling Model Intelligence Under Compute Constraints*, 2026. [arXiv:2612.11484](https://arxiv.org/abs/2612.11484)（§3 推理框架、超节点与 Fast MegaEngine）
+
+**站内延伸**
+
+- [MiniMax-M4 拆解（一）：MSA2 稀疏注意力与 MoE 架构](/blog/minimax-m4-1-msa2稀疏注意力与moe架构/)（lookahead 与 16-token 块的模型侧机制）
+- [MiniMax-M4 拆解（三）：28 个专家与 MOPD 强化学习](/blog/minimax-m4-3-28个专家与mopd强化学习/)（模型怎么练出来、lookahead 如何经约 420B token 适配恢复质量）
+- [KV Cache 存储专题：一条序列占多少显存](/blog/kv-cache存储-从字节账到mla权重吸收/)（每 token 字节账与四种存储形态）
+- [PagedAttention：给 KV Cache 装上虚拟内存](/blog/pagedattention-给kv-cache装上虚拟内存/)（「无缺页中断」与本文「提前备货式缺页」的对照）
+- [PD 分离：把 Prefill 和 Decode 拆开部署](/blog/pd分离-把prefill和decode拆开部署/)（goodput、TPOT 口径与资源池拆分）
+- [一次推理的旅程：Prefill 与 Decode](/blog/一次推理的旅程-prefill与decode/)（decode 为何 memory-bound、42ms 锚点）

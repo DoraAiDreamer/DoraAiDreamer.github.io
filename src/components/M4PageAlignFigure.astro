@@ -1,0 +1,39 @@
+---
+// M4 第二篇图3：4 KiB 页对齐推导 —— 16 token × 256 维 × 1 B = 4096 B = 一个 SSD 页
+---
+<figure>
+  <svg viewBox="0 0 640 300" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">模型结构长出来的存储格式：一个 16-token 块恰好等于一个 4 KiB SSD 页</text>
+
+      {/* 推导链三框 */}
+      {[
+        { x: 30, w: 175, t1: '16 token', t2: 'MSA2 的块大小', c: '#f2f8fa', b: '#0085a1', tc: '#0a5f78' },
+        { x: 232, w: 175, t1: '× 256 维 × 1 B', t2: '共享 FP8 KV 向量', c: '#f2f8fa', b: '#0085a1', tc: '#0a5f78' },
+        { x: 434, w: 175, t1: '= 4,096 B', t2: '正好一个 4 KiB 页', c: '#eef0fb', b: '#5d6dbf', tc: '#3f4d9e' },
+      ].map((b) => (
+        <g>
+          <rect x={b.x} y="52" width={b.w} height="66" rx="8" fill={b.c} stroke={b.b} stroke-width="1.5"></rect>
+          <text x={b.x + b.w / 2} y="82" font-size="15" font-weight="bold" fill={b.tc} text-anchor="middle">{b.t1}</text>
+          <text x={b.x + b.w / 2} y="104" font-size="10.5" fill="#64748b" text-anchor="middle">{b.t2}</text>
+        </g>
+      ))}
+      <text x="218" y="90" font-size="18" fill="#64748b" text-anchor="middle">→</text>
+      <text x="420" y="90" font-size="18" fill="#64748b" text-anchor="middle">→</text>
+
+      {/* 等价关系 */}
+      <line x1="40" y1="140" x2="600" y2="140" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+      <text x="320" y="164" font-size="12.5" font-weight="bold" fill="#334155" text-anchor="middle">一个块 = 一个 SSD 页 = 一个 HBM slot = 一次 miss 一次页读</text>
+
+      {/* 反例 */}
+      <rect x="40" y="182" width="560" height="56" rx="8" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="60" y="206" font-size="11.5" fill="#b14a4a" font-weight="bold">反例：若只读单条 256 B，SSD 仍要整页传输</text>
+      <text x="60" y="226" font-size="11" fill="#b14a4a">浪费 1 − 256/4096 = 93.75% 的字节；页对齐把 read amplification 降到零</text>
+
+      <text x="320" y="266" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：块大小 16 不是随便选的——它让稀疏选择单位与 SSD 物理页、HBM slot 三者天然对齐（MF §5.4）
+      </text>
+      <text x="320" y="284" font-size="9.5" fill="#94a3b8" text-anchor="middle">16-bit 块 ID + 16-bit 保序分数再打包成一个 32-bit key，支持原生整数比较</text>
+    </g>
+  </svg>
+</figure>

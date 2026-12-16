@@ -1,0 +1,40 @@
+---
+// M4 第三篇图1（钩子）：28 个领域专家 vs 一个低延迟通用模型的张力，只画问题不画 MOPD 答案
+---
+<figure>
+  <svg viewBox="0 0 640 300" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">28 个领域专家都很强，但线上只想要一个低延迟通用模型</text>
+
+      {/* 左：28 个专家小格 */}
+      <text x="150" y="60" font-size="11.5" fill="#334155" text-anchor="middle" font-weight="bold">scale-out：多集群并行练 28 个专家</text>
+      {Array.from({ length: 28 }, (_, i) => {
+        const col = i % 7, row = Math.floor(i / 7);
+        return <rect x={40 + col * 32} y={74 + row * 30} width="26" height="24" rx="4"
+          fill={i < 9 ? '#d9eef3' : i < 15 ? '#e4f5ec' : i < 19 ? '#fbe9f0' : '#fdf0e0'}
+          stroke="#94a3b8" stroke-width="0.8"></rect>;
+      })}
+      <text x="152" y="216" font-size="10" fill="#64748b" text-anchor="middle">Coding 9 · Terminal 6 · CUA 4 · Design 2</text>
+      <text x="152" y="232" font-size="10" fill="#64748b" text-anchor="middle">Science 2 · Cyber 1 · Finance 2 · Other 2</text>
+
+      {/* 中：问号 */}
+      <text x="320" y="140" font-size="46" fill="#e6a23c" text-anchor="middle" font-weight="bold">?</text>
+      <text x="320" y="172" font-size="10.5" fill="#b97a1f" text-anchor="middle">怎么合成一个？</text>
+
+      {/* 右：一个 serve 槽位 */}
+      <text x="492" y="60" font-size="11.5" fill="#334155" text-anchor="middle" font-weight="bold">线上：一个通用模型</text>
+      <rect x="412" y="82" width="160" height="100" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"></rect>
+      <text x="492" y="116" font-size="13" font-weight="bold" fill="#0a5f78" text-anchor="middle">单一模型</text>
+      <text x="492" y="138" font-size="10" fill="#5b7a86" text-anchor="middle">低延迟 · 统一上下文</text>
+      <text x="492" y="156" font-size="10" fill="#5b7a86" text-anchor="middle">不必反复切权重</text>
+
+      <rect x="412" y="196" width="160" height="44" rx="8" fill="#fbe3e3" stroke="#e67e7e"></rect>
+      <text x="492" y="215" font-size="9.8" fill="#b14a4a" text-anchor="middle">热切换可行，但每次是 10 秒级加载</text>
+      <text x="492" y="231" font-size="9.8" fill="#b14a4a" text-anchor="middle">+ 上下文碎片化与整合损耗</text>
+
+      <text x="320" y="272" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：真正的矛盾不是「练不出专家」，而是「28 个专家没法直接当成一个低延迟通用模型来 serve」
+      </text>
+    </g>
+  </svg>
+</figure>

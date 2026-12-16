@@ -1,0 +1,32 @@
+---
+// M4 第二篇图5：超 HBM 容量（1152 会话）三方案吞吐实测对照，挂完整测试床条件
+---
+<figure>
+  <svg viewBox="0 0 640 310" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">1,152 会话超过 HBM 容量后：All-HBM 崩、HBM+DRAM 撑住、SSD 方案最高（MF §8.2 实测）</text>
+
+      {/* 坐标轴 */}
+      <line x1="80" y1="240" x2="600" y2="240" stroke="#94a3b8" stroke-width="1.5"></line>
+      <text x="40" y="150" font-size="10.5" fill="#64748b" text-anchor="middle" transform="rotate(-90 40 150)">吞吐（K tok/s）</text>
+
+      {[
+        { x: 120, h: 10, name: 'All-HBM', val: '2.1K', sub: '历史逐出后重算', c: '#fbe3e3', b: '#e67e7e', tc: '#b14a4a' },
+        { x: 300, h: 142, name: 'HiCache', val: '38.6K', sub: 'HBM + host DRAM', c: '#fdf0e0', b: '#e6a23c', tc: '#b97a1f' },
+        { x: 480, h: 175, name: 'MFlashKV', val: '47.6K', sub: 'HBM + SSD', c: '#d9eef3', b: '#0085a1', tc: '#0a5f78' },
+      ].map((m) => (
+        <g>
+          <rect x={m.x} y={240 - m.h} width="110" height={m.h} rx="5" fill={m.c} stroke={m.b} stroke-width="1.5"></rect>
+          <text x={m.x + 55} y={234 - m.h} font-size="13" font-weight="bold" fill={m.tc} text-anchor="middle">{m.val}</text>
+          <text x={m.x + 55} y="260" font-size="12" fill="#334155" text-anchor="middle" font-weight="bold">{m.name}</text>
+          <text x={m.x + 55} y="277" font-size="9.5" fill="#94a3b8" text-anchor="middle">{m.sub}</text>
+        </g>
+      ))}
+
+      <rect x="80" y="288" width="0" height="0"></rect>
+      <text x="320" y="300" font-size="9.8" fill="#64748b" text-anchor="middle">
+        测试床：32 块 NVMe 跨 4 节点 / RoCEv2，closed-loop 回放 429 个 DeepSWE 会话 ×10 副本；中位 TPOT ≤25ms 目标，MF 未披露 GPU 型号
+      </text>
+    </g>
+  </svg>
+</figure>

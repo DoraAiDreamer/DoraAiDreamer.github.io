@@ -1,0 +1,42 @@
+---
+// M4 第二篇图6：国产超节点 serving 形态——Fast MegaEngine 专卡跑 indexer + Attention-FFN 分离
+---
+<figure>
+  <svg viewBox="0 0 640 310" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">Fast MegaEngine：8 卡张量并行，专门拿 1 卡跑全部 68 层索引器</text>
+
+      {/* 8 卡 */}
+      <text x="40" y="60" font-size="11.5" font-weight="bold" fill="#334155">一个 8-way TP 组</text>
+      <rect x="40" y="72" width="120" height="70" rx="8" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.6"></rect>
+      <text x="100" y="98" font-size="12" font-weight="bold" fill="#b97a1f" text-anchor="middle">Rank 0（专卡）</text>
+      <text x="100" y="116" font-size="9.8" fill="#b97a1f" text-anchor="middle">持有全 68 层 index 投影</text>
+      <text x="100" y="132" font-size="9.8" fill="#b97a1f" text-anchor="middle">+ 压缩 index 缓存</text>
+      {[0, 1, 2, 3, 4, 5, 6].map((i) => (
+        <g>
+          <rect x={180 + i * 62} y="72" width="54" height="70" rx="8" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.4"></rect>
+          <text x={207 + i * 62} y="104" font-size="10.5" fill="#0a5f78" text-anchor="middle">Rank {i + 1}</text>
+          <text x={207 + i * 62} y="122" font-size="9" fill="#5b7a86" text-anchor="middle">分担 128 个</text>
+          <text x={207 + i * 62} y="135" font-size="9" fill="#5b7a86" text-anchor="middle">Q 头</text>
+        </g>
+      ))}
+
+      <line x1="40" y1="166" x2="600" y2="166" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+
+      {/* persistent kernel + AFD */}
+      <text x="40" y="190" font-size="11.5" font-weight="bold" fill="#334155">两步关键设计</text>
+      <rect x="40" y="202" width="270" height="62" rx="8" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      <text x="56" y="226" font-size="11" fill="#334155" font-weight="bold">Persistent Megakernel</text>
+      <text x="56" y="244" font-size="10" fill="#64748b">68 层 × 每 GPU 2 个常驻 kernel = 136/步</text>
+      <text x="56" y="259" font-size="10" fill="#64748b">无 grid barrier、无 host 同步，跨 rank 传 16 字节记录</text>
+      <rect x="330" y="202" width="270" height="62" rx="8" fill="#eef0fb" stroke="#5d6dbf"></rect>
+      <text x="346" y="226" font-size="11" fill="#3f4d9e" font-weight="bold">Attention-FFN 分离（AFD）</text>
+      <text x="346" y="244" font-size="10" fill="#5b63a8">decode 时两类算子饱和不对称，拆到不同资源池</text>
+      <text x="346" y="259" font-size="10" fill="#5b63a8">模型与运行时协同定资源比例</text>
+
+      <text x="320" y="292" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：把索引器从关键路径剥离到专卡，配合常驻 kernel，在 950DT 上 100 tps/user 下达 1,589 tps/chip（TR §3.3.5）
+      </text>
+    </g>
+  </svg>
+</figure>

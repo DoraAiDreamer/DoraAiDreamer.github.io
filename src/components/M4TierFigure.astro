@@ -1,0 +1,32 @@
+---
+// M4 第二篇图2：HBM–SSD 两级层次，明确砍掉 host DRAM 这一层（只留 NVMe 队列）
+---
+<figure>
+  <svg viewBox="0 0 640 330" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">MFlashKV 的两级层次：索引与热块留 HBM，冷 KV 直放 SSD，中间不设 DRAM 缓存层</text>
+
+      {/* HBM 层 */}
+      <rect x="40" y="50" width="560" height="92" rx="10" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.6"></rect>
+      <text x="60" y="74" font-size="13" font-weight="bold" fill="#0a5f78">GPU HBM（模型权重 + 热数据）</text>
+      <text x="60" y="96" font-size="11" fill="#334155">· 全量压缩 index keys：FP4 + Softmax Pool，摊到 18 B/token/层，常驻不出 HBM</text>
+      <text x="60" y="115" font-size="11" fill="#334155">· pinned 尾块、第 0–1 层 KV、跨层跨请求共享的 exact-LRU 全局池（prefill 预热）</text>
+      <text x="60" y="134" font-size="10.5" fill="#0a5f78">一个 16-token 块的索引 4,096 B → 288 B（14.2× 缩减）</text>
+
+      {/* DRAM 层：虚线，砍掉 */}
+      <rect x="40" y="156" width="560" height="48" rx="10" fill="#f4f6f8" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="6 4"></rect>
+      <text x="60" y="178" font-size="12.5" font-weight="bold" fill="#64748b">Host DRAM —— 明确不作为 KV 层（常规三层设计在这里放缓存，MFlashKV 砍掉）</text>
+      <text x="60" y="197" font-size="10.5" fill="#94a3b8">只保留注册过的 NVMe 队列（SQ/CQ、doorbell）与有限 staging slot</text>
+
+      {/* SSD 层 */}
+      <rect x="40" y="218" width="560" height="74" rx="10" fill="#eef0fb" stroke="#5d6dbf" stroke-width="1.6"></rect>
+      <text x="60" y="242" font-size="13" font-weight="bold" fill="#3f4d9e">分离式 NVMe SSD 池（完整 FP8 KV 历史，PB 级，多会话聚合容量）</text>
+      <text x="60" y="264" font-size="11" fill="#334155">· 每 token 一个 256 维 FP8 向量 = 256 B；GPU 经链式单边 RDMA 直达，无 CPU 轮询</text>
+      <text x="60" y="283" font-size="10.5" fill="#3f4d9e">一次 miss 恰好一次 4 KiB 页读，零 read amplification</text>
+
+      <text x="320" y="316" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：用「提前领料单（lookahead）+ 直达电梯（GPU 驱动 RDMA）」让中间储藏室变得多余（MF §4.1）
+      </text>
+    </g>
+  </svg>
+</figure>

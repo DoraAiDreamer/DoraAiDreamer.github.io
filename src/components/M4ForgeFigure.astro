@@ -1,0 +1,35 @@
+---
+// M4 第三篇图6：Forge 调度全景——rollout 池、专家打分节点、fast lane、checkpoint 服务
+---
+<figure>
+  <svg viewBox="0 0 640 330" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">Forge：让 28 个专家与学生同时跑起来的 RL 基础设施</text>
+
+      {/* 顶层：调度器 */}
+      <rect x="110" y="48" width="420" height="48" rx="9" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.6"></rect>
+      <text x="320" y="69" font-size="11.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">预测式 Rollout 调度器（AFlow 每 5s 上报）</text>
+      <text x="320" y="86" font-size="9.2" fill="#8a6420" text-anchor="middle">lookahead 优化 P/D · 热切换 5–10s · 吞吐 +51% 对固定 P/D、+13% 对反应式切换</text>
+
+      {/* 三个资源池 */}
+      {[
+        { x: 30, t: 'Rollout 池', d: ['学生 on-policy 采样', 'prefill / decode 分离', '长尾轨迹提前识别'], c: '#f2f8fa', b: '#0085a1', tc: '#0a5f78' },
+        { x: 238, t: '专家节点', d: ['40+ 垂直专家打分', 'Checkpoint 预加载 + RDMA', '3T 切权 >100s → <10s'], c: '#eef0fb', b: '#5d6dbf', tc: '#3f4d9e' },
+        { x: 446, t: 'Fast Lane', d: ['承接残余 straggler', '半异步、记录 policy 版本', 'P90/P99 staleness −37%/−68%'], c: '#e4f5ec', b: '#0f9d68', tc: '#0a7a50' },
+      ].map((b) => (
+        <g>
+          <rect x={b.x} y="122" width="164" height="104" rx="9" fill={b.c} stroke={b.b} stroke-width="1.5"></rect>
+          <text x={b.x + 82} y="146" font-size="11.5" font-weight="bold" fill={b.tc} text-anchor="middle">{b.t}</text>
+          {b.d.map((t, i) => <text x={b.x + 82} y={170 + i * 19} font-size="9.2" fill="#475569" text-anchor="middle">{t}</text>)}
+        </g>
+      ))}
+
+      {/* 底层：容错与加速 */}
+      <rect x="30" y="246" width="580" height="46" rx="8" fill="#f4f6f8" stroke="#cbd5e1"></rect>
+      <text x="320" y="266" font-size="10.3" fill="#334155" text-anchor="middle">每步异步快照（最多丢 1 个 iteration）· 崩溃后 HBM 句柄约 7s 回收 · standby 池平时跑低优先级 rollout</text>
+      <text x="320" y="283" font-size="9.5" fill="#64748b" text-anchor="middle">EPLB 对无均衡基线：训练 +15% / decode +18% · 共享 ViT +4.6% · DSpark + RAR 稳定 EAL 4.4–4.6</text>
+
+      <text x="320" y="316" font-size="10.5" fill="#5b7a86" text-anchor="middle">take-away：调度、容错、权重切换与负载均衡一起，才让「28 专家 scale-out + MOPD scale-in」成为可运行的生产流程</text>
+    </g>
+  </svg>
+</figure>

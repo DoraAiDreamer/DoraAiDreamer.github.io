@@ -1,0 +1,288 @@
+---
+title: "MiniMax-M4 拆解（一）：68 层全稀疏——MSA2 怎样把每 token KV 压到四分之一"
+subtitle: "Shared-KV MQA、细粒度块稀疏、压缩索引器与两层 lookahead，以及图文两套 MoE 路由"
+date: 2026-12-15
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "大模型"
+  - "MiniMax"
+  - "稀疏注意力"
+  - "MoE"
+  - "MSA2"
+  - "多模态"
+---
+
+import Expand from "../../components/Expand.astro";
+import M4KvAccountFigure from "../../components/M4KvAccountFigure.astro";
+import M4PipelineFigure from "../../components/M4PipelineFigure.astro";
+import M4SharedKvFigure from "../../components/M4SharedKvFigure.astro";
+import M4BlockCompareFigure from "../../components/M4BlockCompareFigure.astro";
+import M4IndexerFigure from "../../components/M4IndexerFigure.astro";
+import M4LookaheadFigure from "../../components/M4LookaheadFigure.astro";
+import M4DualRouteFigure from "../../components/M4DualRouteFigure.astro";
+
+2026 年 12 月 3 日，MiniMax 发布旗舰模型 M4：一个 **2.74T 总参数、每 token 仅激活 66B、上下文 100 万 token** 的原生多模态 MoE。它最显眼的结构选择，是 68 层主干**全部**使用稀疏注意力 MSA2（MiniMax Sparse Attention 2），没有一层是传统全注意力。本文是系列第一篇，只回答模型结构问题：MSA2 怎样把单 token KV 压到初代 MSA 的四分之一、MoE 与视觉塔怎么配合。KV 卸到 SSD 的工程实现留给[第二篇](/blog/minimax-m4-2-mflashkv把kv缓存卸到ssd/)，训练与 RL 留给[第三篇](/blog/minimax-m4-3-28个专家与mopd强化学习/)。
+
+> 权重状态（2026-12-15 核实）：技术报告自称 open-weight，但官方仓库 README 原文仍是 "We will release the weights soon."，目前只有 API、没有权重与 config.json。本文所有结构数字均为**技术报告口径**（arXiv:2612.11484），待权重发布后可再与 config 交叉核验。
+
+前置知识：标准注意力公式、MQA/GQA 与 KV Cache 概念（见[《注意力机制演进》](/blog/注意力机制演进-从mha到gqa与mla/)与[《KV Cache 存储专题》](/blog/kv-cache存储-从字节账到mla权重吸收/)），不需要 CUDA 基础。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **MQA**：所有 query 头共享同一组 K/V，把 KV 头数压到 1。
+- **稀疏注意力**：每个查询不看全部历史，只看被选出的一小块 token；softmax 本身仍是精确的。
+- **block（块）**：把连续 token 切成固定长度的小段，选择与读写都以块为单位。
+- **indexer（索引器）**：一个轻量注意力分支，负责给块打分、决定主分支该读哪些块。
+- **RoPE**：旋转位置编码，把位置信息旋进向量的一部分维度。
+- **MoE 路由**：每个 token 由路由器分配给少数几个专家网络，而非全部专家。
+
+</Expand>
+
+## 1. 钩子：先算一条 1M 序列的 KV 账
+
+本节回答：在最激进的共享设计下，一条百万 token 序列到底要占多少 KV。
+
+M4 的每个注意力层，每个 token 只缓存**一个 256 维的共享向量**。在 FP8（每个数 1 字节）下，单层单 token 就是 256 B。全模型 68 层，读者可以自己把乘法按完：
+
+$$
+\text{每 token KV}=256\ \text{B}\times 68=17{,}408\ \text{B}\approx 17\ \text{KiB/token}
+$$
+
+再乘上 100 万 token 的序列长度：
+
+$$
+17{,}408\ \text{B}\times 10^6=1.74\times10^{10}\ \text{B}\approx 17.4\ \text{GB}\ (\text{约 }16.2\ \text{GiB})
+$$
+
+这笔账有四个必须写明的假设：**单条序列、TP=1、FP8、全量不稀疏**。多卡张量并行 TP=$n$ 时每卡 KV 近似除以 $n$，本文数字都是 TP=1 口径。
+
+<M4KvAccountFigure />
+
+*图 1：单 token KV 沿 MHA→GQA→MSA→MSA2 一路下降；柱高为趋势示意，非同一模型严格同口径实测。*
+
+这里要纠正一个容易产生的错觉。17.4 GB 并不是一个「假设稀疏之后」的虚构数字——配套的 MFlashKV 论文（arXiv:2612.09588）明确，SSD 上落盘保存的就是**完整的 FP8 KV 历史**，被稀疏化的是**读进 HBM 参与计算的集合**，不是落盘集合。所以 17.4 GB 就是一条 1M 会话在存储层的真实全量脚印。作为对照，[《KV Cache 存储专题》](/blog/kv-cache存储-从字节账到mla权重吸收/)里 Llama-2-7B 的 MHA 基线是 512 KiB/token，M4 的 17 KiB/token 约为它的三十分之一。
+
+单条序列是 GB 级，但生产系统要同时服务上千个长会话：论文 trace 里中位会话的 KV 就有 5.48 GB，1,700–4,000 个会话聚合起来是 9.4–21.9 TB。HBM 装不下这笔聚合容量，正是第二篇要解决的问题。本文先看这笔账是怎么被压到 17 KiB/token 的。
+
+## 2. 总览：68 层骨架与前向流水线
+
+M4 主干共 68 层，隐藏维度 7,168。注意力子层**全部是 MSA2**；前馈子层则分两段：第 0–3 层是 Dense FFN（所有 token 走同一前馈），第 4–67 层换成稀疏 MoE。
+
+<M4PipelineFigure />
+
+*图 2：视觉 token 经 ViT 汇入，68 层主干注意力统一为 MSA2，前馈 4 层 Dense + 64 层 MoE。*
+
+66B 的每 token 激活参数主要花在两个地方：被选中的 4 个路由专家加 1 个共享专家，以及注意力子层；视觉塔（631M 参数）只在有图像/视频输入时参与。完整规格见技术报告 §4.2。
+
+图像与视频并不走单独的主干，而是先被视觉塔编码成 token，与文本 token 交错进入这同一套 68 层。下面四节依次拆开 MSA2 的四项改进，再讲 MoE 与视觉塔。
+
+## 3. 改进①：Shared-KV MQA 与不带旋转的 Value
+
+这是全书最陡的一道墙，先打个比方。
+
+把每个 token 的 KV 想象成一份 256 页的文件：前 64 页盖上一枚随位置变化的骑缝章，后 192 页保持干净。检索卡 K 需要同时用到章和正文，所以拿全份；内容卡 V 只需要干净的正文，于是只取后面 192 页。低精度存储（BF16/FP8）就像褪色复印，盖过章的页经过「盖章→逆向复原」两次复印后，墨迹会产生不可逆的误差。
+
+比喻要配围栏。这里的「页」指的是向量维度，不是 token；而且在精确算术下，旋转本可以被严格逆运算还原（DeepSeek-V4 的 VO-RoPE 走的就是这条路），真正出问题的是两次旋转之间的低精度舍入。
+
+下面是规范定义。M4 不再为 K 和 V 各存一份张量，而是每个 token 只存一个共享向量 $\mathbf{c}_j\in\mathbb{R}^{256}$，拆成旋转段与非旋转段 $\mathbf{c}_j=[\mathbf{c}_j^R;\mathbf{c}_j^N]$。RoPE 只作用在前 $d_R=64$ 维，按技术报告 Eq.1：
+
+$$
+\mathbf{k}_j=[\mathbf{R}_j\mathbf{c}_j^R;\mathbf{c}_j^N],\qquad \mathbf{v}_j=\mathbf{c}_j^N\in\mathbb{R}^{d_h-d_R}
+$$
+
+也就是 **Key 保留完整 256 维**（64 维旋转后拼回 192 维原样部分），而 **Value 只取后 192 个非旋转维**。
+
+<M4SharedKvFigure />
+
+*图 3：一个共享向量兼作 K/V；V 限制在非旋转维，规避逆旋转的舍入误差。*
+
+为什么 V 不能直接拿旋转后的 Key？如果 Value 复用完整旋转向量，输出会带入绝对位置信息；要抵消就得做一次逆旋转。这个抵消只在精确算术下成立——中间表示以 BF16/FP8 存储时，旋转维度对里的异常通道会产生不可逆舍入，在自注意位置（查询与键同位置）的 value 梯度上误差尤其严重。把 V 限制为非旋转维，就从根上不需要逆旋转。
+
+这个设计带来两个工程收益。其一，K/V 共享一份底层张量，单 token KV 占用比初代 MSA 降为四分之一。其二，反向传播时 K 和 V 的两份梯度可以在芯片上合并后只做一次原子累加，通信流量从 $8H_{kv}NT(d_k+d_v)$ 降到 $8H_{kv}NTd_k$。
+
+<Expand title="展开：原子累加流量是怎么省下来的">
+
+普通 MQA 仍然是 K、V 两个独立张量，反向时各有一份梯度，要分别做原子累加。M4 的 K/V 共享同一存储，两份梯度在芯片上先合并、再写回一次，原子累加的数据量从「K 梯度 + V 梯度」$d_k+d_v$ 份降为只有 $d_k$ 份（对应公式里的 $d_k/(d_k+d_v)$）。这是共享存储在训练侧的附带收益，推理侧的主收益仍是 KV 容量降为四分之一。
+
+</Expand>
+
+## 4. 改进②：细粒度块稀疏，16/128 替换 128/16
+
+有了共享 KV，下一步是决定每个查询到底读哪些块。先用一个最小例子看清两代设计的差别。
+
+假设一个查询的注意力预算是 2,048 个 token。初代 MSA 把序列切成每块 128 token、选 16 块；MSA2 改成每块 16 token、选 128 块。两种切法读到的 token 总数都是 2,048，但块的大小差了 8 倍。
+
+<M4BlockCompareFigure />
+
+*图 4：预算守恒（都是 2,048 token），但 MSA2 的选择粒度细了 8 倍，分散的相关 token 不再让整块无关 token 陪绑。*
+
+技术报告原句是 "retaining the 2,048-token attention budget at an 8× finer selection granularity"。粒度变细的好处是：相关 token 如果在序列里分散分布，大块切法会把同块里大量不相关 token 一起读进来，小块则能各自精准命中。
+
+块数量还顺手解决了索引位宽问题。1M 上下文按 16 token 一块，得到 $10^6/16=65{,}536=2^{16}$ 个候选块，所以块 ID 正好只需 16 bit，还能和一个保序的 16-bit 分数打包成单个 32-bit key，用一次整数比较同时比块号和分数。
+
+那为什么不直接做到 token 级（块大小为 1）最细？因为块太小会带来严重的索引与 I/O 碎片：候选池变大、索引位宽增加、内存访问不再连续。16-token 块保证内存段连续，并且恰好对齐 HBM 与 SSD 的传输粒度——这个「恰好」是第二篇 4 KiB 页对齐的伏笔。此外，选择集合会强制包含序列首块与查询附近的局部块，保证最基础的上下文不丢。
+
+## 5. 改进③：压缩多头索引器，推理时没有指数运算
+
+谁来给 65,536 个候选块打分？是一个比主注意力轻得多的 Index Branch（索引分支）。
+
+先打个比方。一个四人小组讨论后要出纪要：平均池化是不管谁发言都记四分之一的流水账，关键发言被稀释；Softmax Pool 则像每组配一个训练有素的学习委员（每层一个可学习的探针 probe），按发言与议题的相关性分配笔记权重，行家的话多记。
+
+围栏要讲清楚：这个学习委员本身是训练出来的参数，不是额外加一个注意力头；而且池化只发生在索引分支，主注意力读到的仍是未压缩的原始 K/V。
+
+规范机制是这样。索引分支用 16 个 index query 头加单个 key 头（head_dim 128）。对同一文档内每 4 个连续的 index key，用一个可学习 query 做加权 Softmax 汇聚，合成一个代表 key。于是每个 16-token 块只留下 4 个压缩 key，索引器的计算量与 key-cache 存储都降为四分之一。打分时，块分数取各个索引头、各个压缩窗口上的最大缩放点积，再做 exact top-128 选择。
+
+<M4IndexerFigure />
+
+*图 5：4 个 key 经 Softmax Pool 合成 1 个，块级打分后 exact top-128；主分支仍在原始 K/V 上算。*
+
+注意推理路径上只有矩阵乘与 max 归约，**没有指数运算**——指数 softmax 只留给主分支在被选中的少量 token 上做。这让索引打分本身很便宜。
+
+为什么强调是 Softmax Pool 而不是平均池化？因为无训练直接套平均池化会让检索任务明显崩坏。MFlashKV 论文 Table 4（RULER-32K multi-key 单项，训练免费口径）显示：基线 81.8 分，朴素平均池化掉到 28.2，即便是 Softmax Pool 也只有 53.2；而适配恢复要看另一张表 Table 5（RULER-256K avg，基准不同）：切换初期 76.8，经过约 420B token 的继续训练才恢复到 79.9。换句话说，换池化算子不是零成本，lookahead 与压缩都需要一段适配训练才能找回精度。
+
+<Expand title="展开：训练时索引分支怎么学">
+
+训练时索引分支与主干断开（detached），不把梯度回传进主干。它用一个 KL 损失，让每个索引头去对齐自己负责的那 $128/16=8$ 个 query 头在被选 token 上的平均注意力分布——相当于教一个轻量代理去模仿主注意力真正关心的位置。推理时这个代理独立打分，主分支只负责在它选出的块上做精确 softmax。
+
+</Expand>
+
+## 6. 改进④：Indexer Lookahead，提前两层选块
+
+索引器要打分、要等块选完才能读 KV，如果都挤在当前层，选块和取数就会卡在解码关键路径上。M4 的做法是把选块提前。
+
+规范机制（技术报告 Eq.6）：第 $n$ 层的索引器不用本层输入，而是借用第 $n-2$ 层注意力块之后、MoE 块之前的残差状态 $\mathbf{x}'_{n-2}$，做一次 RMSNorm 后就开始选块。lookahead 距离 $m=2$。本层自己的索引器参数保持不变，主分支仍然吃本层的 $\mathbf{x}_n$。前两层因为没有更早的状态可用，回退到本层输入选块。
+
+<M4LookaheadFigure />
+
+*图 6：第 n 层的块在第 n−2 层就选好，赢得两个 MoE block 加一个 attention block 的调度窗口。*
+
+提前两层，换来的是「两个 MoE block + 一个 attention block」的时间窗口：索引器计算可以和专家并行通信重叠，被选中的 KV 块可以从主机内存或 SSD 异步预取，等第 $n$ 层真正要算时数据已经就绪。本节只讲机制；这套提前量具体怎样把 SSD 读延迟完全掩盖掉，是第二篇 MFlashKV 的主题。两篇论文对同一窗口有不同记账方式：技术报告叫「两个 MoE block + 一个 attention block」，MFlashKV 论文叫 1.5-layer window，指的是同一段时间预算，并不矛盾。
+
+## 7. MoE：384 个专家，文本与视觉两套路由
+
+注意力之后是前馈。M4 配 384 个路由专家加 1 个共享专家，每个 token 路由到 top-4 个专家；专家隐藏维 7,168、中间维 5,120，专家线性层以 block-scaled FP4 存储，共享专家始终激活。
+
+文本 token 和视觉 token 的路由机制并不相同。
+
+**文本走 Top-4（token 选专家）。** 路由器先算无 bias 的 sigmoid 亲和度，加上一个可学习 bias 后选 top-4，但门控权重在被选专家内部用无 bias 分数重新归一化。这个 bias 由一个有符号失衡计数器调节：同一方向连续失衡，计数器增大、更新步长加大；方向一旦反转就做纠正并重置。
+
+**视觉段走 block-wise expert-choice（专家反过来选 token）。** 在一个视觉块 $\mathcal{B}$ 内，每个专家独立挑选亲和度最高的若干 token，数量为
+
+$$
+c_{\mathcal{B}}=\min\!\left(\left\lceil \frac{k|\mathcal{B}|}{E}\right\rceil,\ |\mathcal{B}|\right)
+$$
+
+也就是给每个专家承担的视觉负载封了顶，同时避免因果泄漏。技术报告 §2.4.1 还有一句关键规定：只有文本 token 进入驱动 bias 更新与辅助负载均衡损失的专家负载统计（原文 "only text tokens contribute to the expert load statistics"），视觉 token 不参与，以免图文分布互相扰动路由状态。
+
+<M4DualRouteFigure />
+
+*图 7：文本是 token 自己挑专家，视觉段是专家反向挑 token；两套机制互不干扰。*
+
+## 8. 视觉塔：631M 的 ViT 怎样把视频变成 token
+
+视觉塔约 631M 参数、32 层 Transformer，沿用 ViT-H 的主干维度。它把图像/视频变成语言主干能吃的 token，分四步：
+
+| 步骤 | 做法 | 关键数字 |
+| --- | --- | --- |
+| 动态分辨率 | 高、宽对齐到 28 的倍数，尽量保长宽比 | 28 像素对齐 |
+| 时空 patch | 帧两两配对，展平后无 bias 线性投影 | 等价 kernel/stride = 2×14×14 的 3D 卷积 |
+| 32 层 ViT | pre-LayerNorm、GELU、段内双向注意力 | head 80 维；3D RoPE 三个轴各 26 个旋转维 + 22 不变（26×3+22=80） |
+| 2×2 合并 | MLP 投影后把同 2×2 窗口的 4 个向量融合 | 每个 embedding 对应 28×28 区域；图像压缩 4×、视频帧对压缩 8× |
+
+每个视觉段最多 4 个压缩帧（对应最多 8 个采样帧），段边界显式打包、跨段不可见；融合后的视觉 token 填入占位符与文本交错，解码器再对全序列施加统一的一维 RoPE，时间索引在段边界重置。
+
+<Expand title="展开：视觉塔的训练配方">
+
+视觉塔先按 CoCa 框架（图文对比学习 + 自回归 captioning）在内部图文数据上预训练，逐步提高分辨率。接入 M4 时只迁移视觉编码器权重，多模态 projector 从零初始化；联合训练时视觉塔的学习率设为语言模型的十分之一。塔内不用绝对位置嵌入、也没有 class token。
+
+</Expand>
+
+视觉塔的基本概念（patch、projector、图文对齐）在[《多模态大模型》](/blog/多模态大模型-从图文对齐到原生全模态/)里有完整铺垫，这里只保留 M4 特有的规格。
+
+## 9. 边界与横向对照
+
+最后澄清一个容易混淆的点。2025–2026 不少 MoE 模型走「线性注意力 + 全注意力」混合路线（比如 Kimi-K3 的 KDA 与 Full MLA 交替、Qwen3.8 的 GDN 与全注意力周期排布）。**M4 不属于这一类**：它的 68 层全是稀疏 softmax 注意力，被稀疏化的是每个查询读取的 token 集合，softmax 计算本身始终精确。
+
+| 维度 | MSA2（M4） | QSA（Qwen4） | DSA（GLM-5.2） | CSA（DeepSeek-V4） |
+| --- | --- | --- | --- | --- |
+| 索引/选择粒度 | 16-token 块，top-128 | 4-token microblock 池化，top-512 块 | Indexer 分 Full/Shared 两模式 | 分 C4 稀疏 / C128 高压缩等形态 |
+| 注意力预算 | 2,048 token | 2,048 token | 随模式而定 | 随形态而定 |
+| KV 结构 | Shared-KV MQA，单 KV 头 | GQA 主注意力 + MQA 索引器 | MLA 底座 | MLA 底座 |
+| 提前量 | lookahead m=2 | 无同名机制 | 无 | 无 |
+
+表中数字来自各模型自己的论文与本站[结构图鉴](/models/)，测试集与口径各不相同，**不可直接横向比较分数**，这里只对比机制。
+
+本文也要如实交代边界：技术报告没有披露词表大小；权重与 config 尚未发布，68 层、384 专家等数字暂时只能以报告为准，开放后值得再核验一遍。
+
+## 10. 自测
+
+**Q1. M4 每个 token 每层只存多少 KV？为什么一条 1M 序列的全量脚印是 17.4 GB 而不是更小？**
+
+<Expand title="查看答案">
+
+每层每个 token 只存一个 256 维共享向量，FP8 下 256 B；68 层合计约 17 KiB/token。17.4 GB 是「全量不稀疏」的落盘脚印——稀疏化的是读进 HBM 参与计算的集合，SSD 上保存的仍是完整 FP8 历史，所以存储层脚印并不会因为注意力稀疏而变小。
+
+</Expand>
+
+**Q2. Shared-KV 里为什么 Value 只取后 192 维、不带 RoPE？**
+
+<Expand title="查看答案">
+
+若 V 复用旋转后的完整 Key，就要做逆旋转抵消位置信息；逆旋转只在精确算术下严格成立，BF16/FP8 的舍入会在自注意位置造成不可逆误差。把 V 限制在 192 个非旋转维就无需逆旋转，而 Key 仍保留全 256 维，信息不丢。
+
+</Expand>
+
+**Q3. MSA 与 MSA2 的块配置分别是什么？注意力预算变了吗？**
+
+<Expand title="查看答案">
+
+MSA 是块大小 128、选 16 块；MSA2 是块大小 16、选 128 块。两者总预算都是 2,048 token，MSA2 选择粒度细了 8 倍，能更精准命中分散的相关 token。
+
+</Expand>
+
+**Q4（辨析）. 索引器做了 4× 压缩，所以主注意力也是在压缩后的 K/V 上计算的，对吗？**
+
+<Expand title="查看答案">
+
+不对。4× Softmax Pool 只发生在 Index Branch，用来给块打分；Main Branch 做精确 softmax 时读的是被选块对应的**原始未压缩 K/V**。压缩的是索引，不是注意力实际消费的内容。
+
+</Expand>
+
+**Q5. Indexer lookahead 借用的是哪一层的什么状态？前两层怎么办？**
+
+<Expand title="查看答案">
+
+第 n 层借用第 n−2 层注意力块之后、MoE 块之前的残差状态 x′ₙ₋₂，提前两层选块，赢得调度与预取窗口。前两层没有更早的状态可用，回退到本层输入选块（不做 lookahead）。
+
+</Expand>
+
+**Q6（加分）. 文本 token 和视觉 token 为什么要用两套 MoE 路由？**
+
+<Expand title="查看答案">
+
+文本用 token 选专家的 Top-4，配合有状态负载均衡；视觉段用专家选 token 的 block-wise expert-choice，给每个专家的视觉负载封顶并避免因果泄漏。而且只有文本 token 进负载统计与辅助损失，防止视觉分布扰动文本路由状态，两套机制互不干扰。
+
+</Expand>
+
+---
+
+## 参考资料
+
+**论文**
+
+1. MiniMax, *MiniMax-M4: Scaling Model Intelligence Under Compute Constraints*, 2026. [arXiv:2612.11484](https://arxiv.org/abs/2612.11484)（技术报告，本文架构数字主要出自 §2 与 §4.2）
+2. MiniMax, *MFlashKV: LLM Model and Storage Infrastructure Co-Design for High-Performance Sparse Attention Serving*, 2026. [arXiv:2612.09588](https://arxiv.org/abs/2612.09588)（Table 4/5 的池化与适配数据）
+
+**官方资料**
+
+- MiniMax-M4 官方仓库 github.com/MiniMax-AI/MiniMax-M4（权重发布状态以仓库 README 为准，2026-12-15 核实尚未开放）
+- MiniMax 官方发布博客 minimax.cn/blog/m4（API 定价与产品信息，快照以官方页面为准）
+
+**站内延伸**
+
+- [注意力机制演进：从 MHA 到 GQA 与 MLA](/blog/注意力机制演进-从mha到gqa与mla/)（MQA/GQA 与稀疏注意力谱系）
+- [KV Cache 存储专题：一条序列占多少显存](/blog/kv-cache存储-从字节账到mla权重吸收/)（每 token KV 字节账与四种存储形态）
+- [MoE 混合专家模型：以 DeepSeek 为例](/blog/moe混合专家模型-以deepseek为例/)（token 路由与负载均衡基础）
+- [多模态大模型：从图文对齐到原生全模态](/blog/多模态大模型-从图文对齐到原生全模态/)（ViT、patch 与 projector 铺垫）
+- [最新模型结构图鉴](/models/)（M4 交互结构图与同代模型横向对比）

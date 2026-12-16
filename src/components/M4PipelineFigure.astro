@@ -1,0 +1,58 @@
+---
+// M4 第一篇图2：前向流水线 + 68 层层带（4 Dense + 64 MoE，注意力全是 MSA2）
+---
+<figure>
+  <svg viewBox="0 0 640 352" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">MiniMax-M4 前向流水线：视觉汇入，68 层主干全部使用 MSA2 稀疏注意力</text>
+
+      {/* 上半：五个等宽流水线节点（宽 108，间隙 13 放箭头） */}
+      {[
+        { x: 24, top: '视觉塔', nm: 'MiniMax ViT', meta: '631M · 32 层', c: '#fbe9f0', b: '#d55181', tc: '#b23a66' },
+        { x: 145, top: '嵌入', nm: 'Embedding', meta: '统一 1D 位置', c: '#f4f6f8', b: '#94a3b8', tc: '#475569' },
+        { x: 266, top: '68 层主干', nm: 'MSA2 主干', meta: '4 Dense + 64 MoE', c: '#f2f8fa', b: '#0085a1', tc: '#0a5f78' },
+        { x: 387, top: '输出', nm: 'FinalNorm', meta: '+ LM Head', c: '#f4f6f8', b: '#94a3b8', tc: '#475569' },
+        { x: 508, top: '投机解码', nm: 'DSpark ×5', meta: 'Dense 草稿', c: '#e4f5ec', b: '#0f9d68', tc: '#0a7a50' },
+      ].map((n) => (
+        <g>
+          <rect x={n.x} y="48" width="108" height="72" rx="8" fill={n.c} stroke={n.b} stroke-width="1.5"></rect>
+          <text x={n.x + 54} y="69" font-size="9.5" fill="#94a3b8" text-anchor="middle">{n.top}</text>
+          <text x={n.x + 54} y="90" font-size="12" font-weight="bold" fill={n.tc} text-anchor="middle">{n.nm}</text>
+          <text x={n.x + 54} y="108" font-size="9.5" fill="#64748b" text-anchor="middle">{n.meta}</text>
+        </g>
+      ))}
+      {[138.5, 259.5, 380.5, 501.5].map((x) => (
+        <text x={x} y="90" font-size="15" fill="#64748b" text-anchor="middle">→</text>
+      ))}
+
+      <line x1="24" y1="140" x2="616" y2="140" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+
+      {/* 下半：68 层层带 */}
+      <text x="24" y="164" font-size="12" font-weight="bold" fill="#334155">68 层排布：前 4 层 Dense 前馈（青），第 4–67 层 MoE 前馈（紫）；每层注意力子层都是 MSA2</text>
+      {Array.from({ length: 68 }, (_, i) => {
+        const dense = i < 4;
+        const x = 24 + i * 8.7;
+        return (
+          <rect x={x} y="176" width="7.4" height="32" rx="2"
+            fill={dense ? '#26b3a4' : '#9a86e0'}
+            stroke={dense ? '#0e9488' : '#7a5fc0'} stroke-width="0.8"></rect>
+        );
+      })}
+      <text x="24" y="230" font-size="10.5" fill="#0e9488" font-weight="bold">层 0–3：Dense FFN（前 4 层）</text>
+      <text x="24" y="247" font-size="10.5" fill="#7a5fc0" font-weight="bold">层 4–67：MoE FFN（384 路由专家 top-4 + 1 共享专家）</text>
+
+      {/* 图例 */}
+      <rect x="24" y="263" width="13" height="13" rx="2" fill="#26b3a4"></rect>
+      <text x="43" y="274" font-size="10.5" fill="#475569">Dense 层（4/68）</text>
+      <rect x="160" y="263" width="13" height="13" rx="2" fill="#9a86e0"></rect>
+      <text x="179" y="274" font-size="10.5" fill="#475569">MoE 层（64/68）</text>
+      <rect x="296" y="263" width="13" height="13" rx="2" fill="#d9eef3" stroke="#0085a1"></rect>
+      <text x="315" y="274" font-size="10.5" fill="#475569">注意力统一为 MSA2（Index + Main 双分支）</text>
+
+      <text x="320" y="312" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：注意力没有「线性 / 全注意力」之分，68 层全是稀疏 softmax；变化的只是前馈从 Dense 换成 MoE
+      </text>
+      <text x="320" y="332" font-size="9.5" fill="#94a3b8" text-anchor="middle">层带为等宽示意，真实层宽一致；规格出自技术报告 §4.2</text>
+    </g>
+  </svg>
+</figure>

@@ -1,0 +1,39 @@
+---
+// M4 第二篇图1（钩子痛点）：HBM 容量随会话数告急，All-HBM 在超容量后崩到 2.1K
+// 只画痛点，不画 MFlashKV 恢复线；数字出自 MF §8.2 实测
+---
+<figure>
+  <svg viewBox="0 0 640 300" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#b14a4a" text-anchor="middle">只靠 HBM 装 KV：会话数超过显存容量后，吞吐断崖（MF §8.2 实测，本图只画问题）</text>
+
+      {/* 坐标轴 */}
+      <line x1="70" y1="240" x2="600" y2="240" stroke="#94a3b8" stroke-width="1.5"></line>
+      <line x1="70" y1="56" x2="70" y2="240" stroke="#94a3b8" stroke-width="1.5"></line>
+      <text x="36" y="150" font-size="10.5" fill="#64748b" text-anchor="middle" transform="rotate(-90 36 150)">解码吞吐（K tok/s）</text>
+      <text x="600" y="262" font-size="10.5" fill="#64748b" text-anchor="end">并发会话数 →</text>
+
+      {/* HBM 容量虚线 */}
+      <line x1="335" y1="56" x2="335" y2="240" stroke="#b14a4a" stroke-width="1.3" stroke-dasharray="6 4"></line>
+      <text x="335" y="50" font-size="10.5" fill="#b14a4a" text-anchor="middle" font-weight="bold">HBM 装不下全量 KV（约 1,152 会话）</text>
+
+      {/* All-HBM 曲线：768 时尚可，1152 崩到 2.1K，1920 更低 */}
+      <path d="M 90 96 L 200 100 L 300 108 L 360 226 L 470 230 L 560 232"
+        fill="none" stroke="#e67e7e" stroke-width="2.4"></path>
+      {[
+        { x: 90, y: 96, t: '768 会话' },
+        { x: 360, y: 226, t: '1,152 会话' },
+        { x: 560, y: 232, t: '1,920 会话' },
+      ].map((p) => <circle cx={p.x} cy={p.y} r="4" fill="#b14a4a"></circle>)}
+      <text x="90" y="86" font-size="10.5" fill="#334155" text-anchor="middle">38.8K（正常）</text>
+      <text x="392" y="222" font-size="11" fill="#b14a4a" font-weight="bold">崩到 2.1K</text>
+      <text x="90" y="258" font-size="10" fill="#64748b" text-anchor="middle">768</text>
+      <text x="360" y="258" font-size="10" fill="#64748b" text-anchor="middle">1,152</text>
+      <text x="560" y="258" font-size="10" fill="#64748b" text-anchor="middle">1,920</text>
+
+      <text x="320" y="286" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：历史被逐出后下一轮要重算，prefill 被打满；agent 长轨迹让 KV 只增不减，HBM 必然先撞墙
+      </text>
+    </g>
+  </svg>
+</figure>

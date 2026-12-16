@@ -1,0 +1,36 @@
+---
+// M4 第三篇图4：五档 effort 的质量-成本 trade-off（TR Fig.28 口径，三组基准低→max 增量）
+---
+<figure>
+  <svg viewBox="0 0 640 320" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">五档思考深度：从 low 到 max，分数上涨的代价是更多输出 token</text>
+
+      {/* 上方：三组增量独立区 */}
+      <text x="40" y="54" font-size="11" font-weight="bold" fill="#334155">low → max 的分数增量 / 输出 token 倍数（三个基准各一档）：</text>
+      <text x="40" y="74" font-size="10.5" fill="#0a5f78">Code++：+18.3 分 · 约 1.5× token</text>
+      <text x="240" y="74" font-size="10.5" fill="#0a5f78">OSWorld v2.1：+10.6 分 · 约 1.9×</text>
+      <text x="470" y="74" font-size="10.5" fill="#0a5f78">Frontier Finance：+7.4 分 · 约 5.7×</text>
+
+      {/* 五档阶梯：基线 252，最高 h=110 → 顶 142，与上方文字 y=74 留足空间 */}
+      {[
+        { x: 50, h: 32, name: 'low', c: '#f4f6f8', b: '#94a3b8' },
+        { x: 166, h: 50, name: 'medium', c: '#eef4f7', b: '#7fa8b5' },
+        { x: 282, h: 68, name: 'high', c: '#e2f0f4', b: '#4d93a6' },
+        { x: 398, h: 88, name: 'xhigh', c: '#d9eef3', b: '#0085a1' },
+        { x: 514, h: 110, name: 'max', c: '#cfe7ee', b: '#0a5f78' },
+      ].map((s) => (
+        <g>
+          <rect x={s.x} y={252 - s.h} width="86" height={s.h} rx="5" fill={s.c} stroke={s.b} stroke-width="1.4"></rect>
+          <text x={s.x + 43} y="272" font-size="11.5" fill="#334155" text-anchor="middle" font-weight="bold">{s.name}</text>
+        </g>
+      ))}
+      <line x1="36" y1="252" x2="604" y2="252" stroke="#94a3b8" stroke-width="1.4"></line>
+      <text x="320" y="132" font-size="9.5" fill="#94a3b8" text-anchor="middle">柱高仅示意输出 token 随档位增长，非按比例实测</text>
+
+      <text x="320" y="300" font-size="10.8" fill="#5b7a86" text-anchor="middle">
+        take-away：边际递减明显——金融多花 5.7× token 只多换 7.4 分；评测主表取 Max 档（T=1.0、top-p=0.95）
+      </text>
+    </g>
+  </svg>
+</figure>

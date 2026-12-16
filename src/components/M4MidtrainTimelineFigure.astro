@@ -1,0 +1,35 @@
+---
+// M4 第三篇图2：24K→192K→1M→SFT 三阶段时间轴（YaRN 相对原始 24K，optimizer 每阶段重置）
+---
+<figure>
+  <svg viewBox="0 0 640 300" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">上下文扩展三阶段：24K 预训练 → 192K → 1M，最后轨迹 SFT</text>
+
+      {/* 主轴 */}
+      <line x1="60" y1="112" x2="580" y2="112" stroke="#cbd5e1" stroke-width="3"></line>
+
+      {[
+        { x: 90, stage: '预训练', len: '24K', lr: 'WSD', data: '自然语料 + 图文，24K 起就启用稀疏注意力', c: '#f4f6f8', b: '#94a3b8', tc: '#475569' },
+        { x: 250, stage: 'Stage 1', len: '192K', lr: 'LR 线性衰减', data: '大规模 agentic 轨迹 + 高比例自然语料回放', c: '#fdf0e0', b: '#e6a23c', tc: '#b97a1f' },
+        { x: 410, stage: 'Stage 2', len: '1M', lr: 'LR 恒定', data: '维持自然/轨迹平衡，长度分布按 1M 重调', c: '#f2f8fa', b: '#0085a1', tc: '#0a5f78' },
+        { x: 555, stage: 'Stage 3', len: 'SFT', lr: 'cosine 衰减', data: '轨迹主导，ChatML 格式', c: '#e4f5ec', b: '#0f9d68', tc: '#0a7a50' },
+      ].map((s) => (
+        <g>
+          <circle cx={s.x} cy="112" r="8" fill={s.c} stroke={s.b} stroke-width="2"></circle>
+          <text x={s.x} y="86" font-size="11" font-weight="bold" fill={s.tc} text-anchor="middle">{s.stage}</text>
+          <text x={s.x} y="140" font-size="15" font-weight="bold" fill={s.tc} text-anchor="middle">{s.len}</text>
+          <text x={s.x} y="158" font-size="9.5" fill="#64748b" text-anchor="middle">{s.lr}</text>
+          <text x={s.x} y="180" font-size="9" fill="#94a3b8" text-anchor="middle">{s.data.slice(0, 15)}</text>
+          <text x={s.x} y="194" font-size="9" fill="#94a3b8" text-anchor="middle">{s.data.slice(15)}</text>
+        </g>
+      ))}
+
+      <line x1="40" y1="216" x2="600" y2="216" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+      <text x="40" y="238" font-size="10.5" fill="#334155">YaRN：每阶段 scale factor 都相对原始 24K 设定，<tspan font-weight="bold" fill="#b97a1f">不逐段复利</tspan>；optimizer state 每阶段重新初始化。</text>
+      <text x="40" y="258" font-size="10.5" fill="#334155">省略 YaRN 的 attention temperature scaling：MSA2 每步选中的 token 数不随序列长度增长。</text>
+
+      <text x="320" y="286" font-size="11" fill="#5b7a86" text-anchor="middle">take-away：长度是分两段「拉长」的，每段都重新校准数据长度分布与优化器状态（TR §5.2）</text>
+    </g>
+  </svg>
+</figure>

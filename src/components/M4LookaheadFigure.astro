@@ -1,0 +1,50 @@
+---
+// M4 第一篇图6：Indexer Lookahead m=2 —— 第 n 层借用 n−2 层 attention 后、MoE 前的状态提前选块
+---
+<figure>
+  <svg viewBox="0 0 640 312" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">Indexer Lookahead（m=2）：第 n 层的块，提前两层就选好</text>
+
+      {/* lookahead 虚弧线与说明（整体下移，框从 y=72 起，给顶部留足空间） */}
+      <path d="M 120 72 Q 120 50 300 50 Q 540 50 540 70" fill="none" stroke="#e6a23c" stroke-width="1.6" stroke-dasharray="5 4"></path>
+      <text x="320" y="46" font-size="10" fill="#b97a1f" text-anchor="middle" font-weight="bold">第 n 层 indexer 取 x′ₙ₋₂ 做 RMSNorm，提前算出第 n 层要读的块</text>
+
+      {/* 三层时间轴 */}
+      {[
+        { x: 60, layer: '第 n−2 层', sub: 'x′ₙ₋₂：attention 后、MoE 前', hi: true },
+        { x: 270, layer: '第 n−1 层', sub: '整层计算（含 MoE）', hi: false },
+        { x: 480, layer: '第 n 层', sub: 'Main Branch 吃本层 x_n', hi: false },
+      ].map((b) => (
+        <g>
+          <rect x={b.x} y="72" width="120" height="62" rx="8"
+            fill={b.hi ? '#fdf0e0' : '#f4f6f8'}
+            stroke={b.hi ? '#e6a23c' : '#94a3b8'} stroke-width="1.5"></rect>
+          <text x={b.x + 60} y="96" font-size="12" font-weight="bold" fill={b.hi ? '#b97a1f' : '#334155'} text-anchor="middle">{b.layer}</text>
+          <text x={b.x + 60} y="115" font-size="9" fill="#64748b" text-anchor="middle">{b.sub}</text>
+        </g>
+      ))}
+      <text x="225" y="106" font-size="16" fill="#64748b" text-anchor="middle">→</text>
+      <text x="435" y="106" font-size="16" fill="#64748b" text-anchor="middle">→</text>
+
+      <line x1="40" y1="158" x2="600" y2="158" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+
+      {/* 赢得的窗口 */}
+      <text x="24" y="182" font-size="11.5" font-weight="bold" fill="#334155">提前量换来一个调度窗口（两个 MoE block + 一个 attention block）</text>
+      <rect x="40" y="194" width="170" height="44" rx="8" fill="#fdf0e0" stroke="#e6a23c"></rect>
+      <text x="125" y="214" font-size="10.5" fill="#b97a1f" text-anchor="middle" font-weight="bold">indexer 计算</text>
+      <text x="125" y="230" font-size="9.5" fill="#b97a1f" text-anchor="middle">与 expert 并行通信重叠</text>
+      <rect x="235" y="194" width="170" height="44" rx="8" fill="#f2f8fa" stroke="#0085a1"></rect>
+      <text x="320" y="214" font-size="10.5" fill="#0a5f78" text-anchor="middle" font-weight="bold">KV 块异步预取</text>
+      <text x="320" y="230" font-size="9.5" fill="#0a5f78" text-anchor="middle">从主机内存 / SSD 提前搬入</text>
+      <rect x="430" y="194" width="170" height="44" rx="8" fill="#e4f5ec" stroke="#0f9d68"></rect>
+      <text x="515" y="214" font-size="10.5" fill="#0a7a50" text-anchor="middle" font-weight="bold">第 n 层真正计算时</text>
+      <text x="515" y="230" font-size="9.5" fill="#0a7a50" text-anchor="middle">数据已就绪，不卡在关键路径</text>
+
+      <text x="320" y="270" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：选块与取数被藏进前两层的计算时间；本层 indexer 参数不变，Main Branch 仍吃本层 x_n
+      </text>
+      <text x="320" y="290" font-size="9.5" fill="#94a3b8" text-anchor="middle">前 2 层没有更早状态可用，回退本层输入选块；I/O 如何被完全掩盖见第二篇 MFlashKV（TR §2.1 Eq.6）</text>
+    </g>
+  </svg>
+</figure>

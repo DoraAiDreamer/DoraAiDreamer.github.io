@@ -1,0 +1,45 @@
+---
+// M4 第二篇图4：lookahead 两层窗口把选块与 SSD 读盘掩盖在计算之后（与第一篇图6 同构，此图侧重 I/O）
+---
+<figure>
+  <svg viewBox="0 0 640 300" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">选块与读盘被藏进前两层计算：每步 28–31 ms 的活，只暴露 2.2–2.4 ms</text>
+
+      {/* 两条时间轴：计算层 vs I/O */}
+      <text x="30" y="68" font-size="11" fill="#334155" font-weight="bold">GPU 计算</text>
+      {[
+        { x: 90, w: 150, t: '第 n−2 层 MoE', c: '#fdf0e0', b: '#e6a23c' },
+        { x: 260, w: 150, t: '第 n−1 层整层', c: '#f4f6f8', b: '#94a3b8' },
+        { x: 430, w: 150, t: '第 n 层注意力', c: '#f2f8fa', b: '#0085a1' },
+      ].map((b) => (
+        <g>
+          <rect x={b.x} y="54" width={b.w} height="40" rx="7" fill={b.c} stroke={b.b} stroke-width="1.4"></rect>
+          <text x={b.x + b.w / 2} y="79" font-size="11" fill="#334155" text-anchor="middle">{b.t}</text>
+        </g>
+      ))}
+
+      <text x="30" y="140" font-size="11" fill="#3f4d9e" font-weight="bold">异步 I/O</text>
+      <rect x="90" y="126" width="150" height="40" rx="7" fill="#eef0fb" stroke="#5d6dbf" stroke-width="1.4"></rect>
+      <text x="165" y="144" font-size="10.5" fill="#3f4d9e" text-anchor="middle">① 索引选块 T_sel</text>
+      <text x="165" y="159" font-size="9.5" fill="#3f4d9e" text-anchor="middle">藏进 n−2 的 MoE 时间</text>
+      <rect x="260" y="126" width="150" height="40" rx="7" fill="#eef0fb" stroke="#5d6dbf" stroke-width="1.4"></rect>
+      <text x="335" y="144" font-size="10.5" fill="#3f4d9e" text-anchor="middle">② SSD 取块 T_fetch</text>
+      <text x="335" y="159" font-size="9.5" fill="#3f4d9e" text-anchor="middle">藏进 n−1 整层时间</text>
+      <rect x="430" y="126" width="150" height="40" rx="7" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.4"></rect>
+      <text x="505" y="144" font-size="10.5" fill="#0a7a50" text-anchor="middle">③ 数据已就绪</text>
+      <text x="505" y="159" font-size="9.5" fill="#0a7a50" text-anchor="middle">关键路径不等 I/O</text>
+
+      <line x1="40" y1="190" x2="600" y2="190" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+      <text x="40" y="214" font-size="11.5" fill="#334155">时序预算（充分非必要，一侧余量可补另一侧）：</text>
+      <rect x="40" y="226" width="270" height="40" rx="8" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      <text x="175" y="251" font-size="11.5" fill="#334155" text-anchor="middle">T_sel ≤ T_MoE(ℓ−2)</text>
+      <rect x="330" y="226" width="270" height="40" rx="8" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      <text x="465" y="251" font-size="11.5" fill="#334155" text-anchor="middle">T_fetch ≤ T_layer(ℓ−1)</text>
+
+      <text x="320" y="290" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：远程批量 64 块 P50 仅 137 µs（摊 2.1 µs/块），而一个 decode 层约 812 µs，读盘完全藏得住（MF §4.2/§7）
+      </text>
+    </g>
+  </svg>
+</figure>

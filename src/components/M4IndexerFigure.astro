@@ -1,0 +1,45 @@
+---
+// M4 第一篇图5：压缩多头索引器 —— 每 4 个 index key 经可学习 probe 做 Softmax Pool 合成 1 个，再块打分 exact top-128
+---
+<figure>
+  <svg viewBox="0 0 640 330" width="100%" xmlns="http://www.w3.org/2000/svg">
+    <g font-family="-apple-system,'PingFang SC','Microsoft YaHei',sans-serif">
+      <text x="320" y="26" font-size="14" font-weight="bold" fill="#0c5f74" text-anchor="middle">Index Branch：4 个 key 加权合成 1 个，打分后 exact top-128（推理无指数运算）</text>
+
+      {/* 第一步：4 key Softmax Pool */}
+      <text x="24" y="58" font-size="11.5" font-weight="bold" fill="#334155">① 同一文档内每 4 个连续 index key</text>
+      {[0, 1, 2, 3].map((i) => (
+        <rect x={40 + i * 56} y="70" width="48" height="30" rx="4" fill="#f4f6f8" stroke="#94a3b8"></rect>
+      ))}
+      {[0, 1, 2, 3].map((i) => (
+        <text x={64 + i * 56} y="89" font-size="10" fill="#475569" text-anchor="middle">key{i + 1}</text>
+      ))}
+      <text x="152" y="124" font-size="18" fill="#64748b" text-anchor="middle">↓</text>
+      <rect x="40" y="132" width="224" height="44" rx="8" fill="#fdf0e0" stroke="#e6a23c" stroke-width="1.5"></rect>
+      <text x="152" y="152" font-size="11.5" font-weight="bold" fill="#b97a1f" text-anchor="middle">Softmax Pool（每层一个可学习 probe）</text>
+      <text x="152" y="168" font-size="9.5" fill="#b97a1f" text-anchor="middle">按相关性加权汇聚，非平均池化 → 1 个代表 key</text>
+
+      {/* 第二步：打分 top-k */}
+      <text x="316" y="124" font-size="18" fill="#64748b" text-anchor="middle">→</text>
+      <text x="340" y="58" font-size="11.5" font-weight="bold" fill="#334155">② 16 个 index Q 头块级打分</text>
+      <rect x="340" y="70" width="276" height="46" rx="8" fill="#f2f8fa" stroke="#0085a1" stroke-width="1.5"></rect>
+      <text x="478" y="90" font-size="11" fill="#0a5f78" text-anchor="middle">分数 = 各头/各压缩窗口的最大缩放点积</text>
+      <text x="478" y="106" font-size="9.5" fill="#5b7a86" text-anchor="middle">16 Q 头 + 单 key 头，head_dim 128</text>
+      <text x="478" y="138" font-size="18" fill="#64748b" text-anchor="middle">↓</text>
+      <rect x="340" y="146" width="276" height="30" rx="8" fill="#d9eef3" stroke="#0085a1" stroke-width="1.5"></rect>
+      <text x="478" y="165" font-size="11" font-weight="bold" fill="#0a5f78" text-anchor="middle">③ exact Top-128 块 = 2,048 token</text>
+
+      <line x1="24" y1="196" x2="616" y2="196" stroke="#e2e8f0" stroke-dasharray="4 4"></line>
+
+      {/* 第三步：主分支在原始 K/V 上算 */}
+      <rect x="24" y="212" width="592" height="52" rx="8" fill="#e4f5ec" stroke="#0f9d68" stroke-width="1.5"></rect>
+      <text x="320" y="234" font-size="12" font-weight="bold" fill="#0a7a50" text-anchor="middle">④ Main Branch 只在被选中块的「原始未压缩 K/V」上做精确 softmax</text>
+      <text x="320" y="252" font-size="10" fill="#0a7a50" text-anchor="middle">索引压缩 4× 只发生在 Index Branch；主注意力读到的 K/V 不压缩，选择结果对全部 128 个 Q 头共享</text>
+
+      <text x="320" y="292" font-size="11" fill="#5b7a86" text-anchor="middle">
+        take-away：索引器计算与 key-cache 存储均降 4×；训练时索引分支 detached，用 KL 对齐其负责的 8 个 Q 头平均注意力
+      </text>
+      <text x="320" y="310" font-size="9.5" fill="#94a3b8" text-anchor="middle">机制出自技术报告 §2.1 Eq.3–5；无训练直接套平均池化会使检索任务显著下降（MF Table 4）</text>
+    </g>
+  </svg>
+</figure>

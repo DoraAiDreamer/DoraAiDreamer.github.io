@@ -1,0 +1,252 @@
+---
+title: "MiniMax-M4 拆解（三）：28 个专家怎样炼成一个模型——scale-out-then-scale-in 的 RL 工程"
+subtitle: "Mid-training 三阶段、MSynth 任务工厂、CISPO 与五档 effort，以及 MOPD 多教师在策略蒸馏"
+date: 2026-12-16
+author: "DoraAiDreamer"
+category: "大模型"
+tags:
+  - "大模型"
+  - "强化学习"
+  - "MOPD"
+  - "蒸馏"
+  - "MiniMax"
+  - "Agent"
+---
+
+import Expand from "../../components/Expand.astro";
+import M4TeachersHookFigure from "../../components/M4TeachersHookFigure.astro";
+import M4MidtrainTimelineFigure from "../../components/M4MidtrainTimelineFigure.astro";
+import M4MsynthFigure from "../../components/M4MsynthFigure.astro";
+import M4EffortFigure from "../../components/M4EffortFigure.astro";
+import M4MopdFigure from "../../components/M4MopdFigure.astro";
+import M4ForgeFigure from "../../components/M4ForgeFigure.astro";
+
+前两篇讲模型结构与推理存储，本篇讲它怎么被练出来。M4 的后训练路线可以概括成八个字：**scale-out, then scale-in**——先跨多个集群、和领域专家并行练出 28 个专用 RL 模型，再用多教师在策略蒸馏（MOPD）把它们的能力合并进一个统一模型。
+
+> 权重状态（2026-12-15 核实）：M4 权重尚未发布，本文训练细节均出自技术报告（arXiv:2612.11484）§4–6。
+
+<Expand title="术语速查（先扫一眼，读完回看）">
+
+- **CISPO**：clip 重要性比、stop-gradient、按 token 总数归一化的 RL 目标。
+- **MOPD**：多教师在策略蒸馏，学生自己采样、冻结专家只对采样 token 打分。
+- **horizon**：一次训练覆盖的轨迹长度/交互跨度，越长越接近真实长任务。
+- **Harbor**：M4 统一的 agent 任务格式，一个任务由 Query、World、Verifier 组成。
+- **on-policy / staleness**：采样轨迹与当前策略的一致程度；学生更新多版后旧轨迹就「陈旧」。
+- **EAL**：平均接受长度，投机解码一次验证实际落下的 token 数。
+
+</Expand>
+
+## 1. 钩子：28 个教师，1 个学生
+
+先算一笔能自己验证的账。假设 SFT 学生在某领域得 60 分，领域专家得 90 分，差距是 30 分。MOPD 的 prefix（短轨迹）阶段能闭合约 80% 的差距，也就是学生到 $60+30\times0.8=84$ 分，而这一阶段只花全长度训练约 10–15% 的 GPU 小时。反过来，prefix 每 1% 预算大约闭合 $80\%\div(10\text{–}15)=5.3\%\text{–}8\%$ 的差距。
+
+再看后半句：分阶段扩展 horizon 后，学生在 full-length 预算的 40% 以内就能接近或略超专家；而不分阶段、直接上全长度的对照组，消耗 2.5 倍以上算力后仍低于专家天花板。
+
+矛盾不在于「练不出专家」。专家权重其实可以热切换服务（3T 参数切权已压到 10 秒以内），真正的代价是每次切换的 10 秒级加载、上下文碎片化，以及多套专家无法合成一个低延迟、统一上下文的通用模型。
+
+<M4TeachersHookFigure />
+
+*图 1：28 个领域专家与单一通用 serve 模型之间的张力；MOPD 是答案，但本图只画问题。*
+
+## 2. 预训练 recap：稀疏架构从第一天就启用
+
+M4 在 **24K** 上下文的预训练阶段就启用了稀疏注意力，而不是等长上下文阶段才临时替换。训练用 WSD（Warmup–Stable–Decay）学习率 schedule，峰值学习率 $2\times10^{-4}$、weight decay 0.1，归一化为 zero-centered RMSNorm。
+
+优化器分工值得记一笔，因为它是后面理解 MOPD 稳定性的前置：**Muon** 负责二维主干权重矩阵（先做 Nesterov lookahead，再用 Newton–Schulz 迭代把活跃奇异值推向 1），**AdamW** 负责 token embedding、归一化层与 LM head 等其余参数。
+
+量化也不是训练后的临时处理，而是从 1M-token mid-training 阶段就开始的 QAT，训练前向、RL rollout 与推理部署共用一套方案：
+
+| 部分 | 方案 |
+| --- | --- |
+| routed MoE 专家线性层 | block-scaled FP4，一维分块，不用随机 Hadamard 变换 |
+| indexer 的 Q/K | 同为 FP4，打分前反量化为 BF16，让选择也暴露在量化误差下 |
+| 非 routed 线性层（注意力投影、共享专家等） | FP8 |
+| 稀疏注意力 QKV | FP8 E4M3，不做 block scaling |
+| 反向传播 | 用反量化操作数跑 BF16 GEMM，并复现前向 scaling 与 FP8 舍入 |
+
+这里有个重要边界：**这是训练配方，不是事后量化**。拿一个已训练好的 checkpoint 直接套 FP4，不在论文支持的精度保证范围内。
+
+投机解码的草稿模型也经历过一次替换：预训练阶段先挂单个 MTP 模块（沿用 MiniMax-M2 设计）帮助主模型收敛，1M 长上下文阶段起替换成 5 层 Dense 的 DSpark，并贯穿全部 post-training；DSpark 的损失梯度不回传主模型，草稿独立优化。接受率、EAL 等概念见[《投机解码》](/blog/投机解码-小模型打草稿大模型一次批改/)。
+
+## 3. Mid-training 三阶段：24K → 192K → 1M → SFT
+
+预训练语料覆盖网页、书籍、学术文献、PDF、代码、视频与领域视觉数据，从一开始就混合文本、代码与图文交错序列。真正把上下文和 agent 能力拉起来的是 mid-training 三阶段。
+
+<M4MidtrainTimelineFigure />
+
+*图 2：上下文分两段扩展，每阶段重设数据长度分布与优化器状态；YaRN 的 scale 始终相对原始 24K。*
+
+三个阶段顺序执行，每阶段从上一阶段 final checkpoint 初始化：
+
+- **Stage 1（192K，长上下文与 agent 基础）**：大规模引入 agentic 轨迹，同时保留高比例自然语料回放以抑制遗忘；学习率 warmup 后线性衰减。
+- **Stage 2（1M，百万 token 扩展）**：维持自然数据与轨迹的平衡，按 1M 重新调校长度分布；学习率恒定在 Stage 1 的最终值。
+- **Stage 3（SFT）**：轨迹主导的 SFT 数据，采用 ChatML 格式；短 warmup 后 cosine 衰减。
+
+YaRN 的用法有两个容易写错的细节。其一，每个阶段的 scale factor 都相对**原始 24K** 预训练长度设定，而不是在上一阶段基础上复利——生活化地说，每阶段都拿 24K 这把原始尺子量，不拿上一阶段已经拉长的尺子再量一次。其二，每阶段开始时 optimizer state 重新初始化。另外，M4 明确省略了 YaRN 的 attention temperature scaling，原因是 MSA2 每步选中的 token 数并不随序列长度增长，不需要这项修正。
+
+轨迹数据本身要经过过滤、去重与去污染、refinement、多样性控制四步；refinement 既改整条轨迹，也会把有缺陷的 turn mask 掉、不计入 loss。训练使用数十个外部 harness（包括 Claude Code、Codex、OpenCode 等）与原生 MiniMax Code，避免策略只适应单一工具约定。
+
+## 4. MSynth：RL 任务的工业化生产线
+
+28 个专家需要大量可验证的任务。MSynth 是一个全自动端到端的任务合成系统，统一用 Harbor 格式把任务表示为三元组：**Query**（自然语言、与解法无关的目标）、**World**（隔离可复现的执行环境）、**Verifier**（可执行断言、测试套件或细粒度 rubric，rollout 时对策略严格隐藏）。
+
+<M4MsynthFigure />
+
+*图 3：标准管线与三个定向来源产出候选，统一进 Mill 验证精修，失败信号回流。*
+
+候选任务有四个来源：一条 **Standard Pipeline** 从真实仓库与 PR 大规模挖掘（筛选仓库、构建环境、验证 fail-to-pass / missing-to-pass / pass-to-pass 信号、再合成与解法无关的题面）；三条 **Targeted Pipelines** 分别补弱项能力类别、挖掘线上脱敏轨迹的失败模式、回放有初始工作区快照的内部反馈。
+
+所有候选统一进入 **Mill** 自动精修闭环：Author 独立写出替代解与陷阱，Mechanical 关卡检查参考解可复现、no-op 会失败、陷阱能被拒绝、替代解能通过，再由看不到 verifier 的 Solver 盲跑、Reviewer 按缺陷分类判定，最终给出 clean / usable / disputed / unsolvable 四种状态。验证不过的任务不会直接进训练池，失败信号回流到定向管线。还有一个经验：只训窄分布的 targeted batch 会导致 distribution shift，所以验证后的 targeted 任务要和标准池 **co-train**。
+
+## 5. Scale-out：28 个领域专家怎样训
+
+28 个专家 track 从同一个 SFT cold-start checkpoint 出发，按任务族、环境、harness 与 reward 设计进一步细分：
+
+<Expand title="展开：28 个专家的完整分组（TR Table 1）">
+
+| 领域 | 数量 | 代表专家族 |
+| --- | --- | --- |
+| Coding | 9 | issue 修复、仓库生成、代码迁移、质量优化、ML、GPU/CUDA kernel、算法与系统优化、底层性能、agent 行为对齐 |
+| Terminal Use & Agent | 6 | 复杂 shell、CLI 工具、Linux/系统运维；企业工作流、知识交付、深度研究、商业模拟 |
+| Computer Use | 4 | GUI grounding、通用 computer use、生产力软件、创意软件 |
+| Design & Artifacts | 2 | 3D 生成与代码转视频；游戏、SVG、Web 开发 |
+| Science | 2 | 数学与科学求解；跨学科专家知识 |
+| Cybersecurity | 1 | 代码审计、漏洞修复、逆向、威胁狩猎、Web3、密码分析 |
+| Finance | 2 | 股票研究、财务建模与估值、并购尽调、会计税务审计、量化风险 |
+| Other | 2 | 法律与咨询；电路工程 |
+
+合计 28 个、覆盖 7+ 领域；论文称该组合可从 28 扩展到数百个 track。
+
+</Expand>
+
+基础 RL 算法是 **CISPO**（Clipped Importance Sampling Policy Optimization）：重要性比 $r(\theta)=\pi_\theta/\pi_{roll}$ 只保留上界 clip，且截断权重包在 stop-gradient 里，只重缩放梯度；分母用组内全部轨迹的 token 总数，让不同长度轨迹的每个 token 等权。RL 训练在 FP4 下进行，保留 FP32 master weights，并用两种办法缓解小更新被量化吞掉：从高精度 SFT master 初始化，或同步 FP4 参数时做 stochastic rounding。
+
+为了同时控制质量与成本，M4 对「推理 token 数」和「交互轮数」施加联合惩罚，系数随 effort 档位指数衰减。二值奖励下只要取 $C_{max}<1$，就能保证任何成功样本的 shaped reward 仍高于任何失败样本——惩罚只在同类样本内部重排，不会颠倒正负序。相比只罚长度，联合惩罚让总响应 token 减少约 20%，在多个 agent 基准上以约 80% 的输出长度拿到更高 pass rate。
+
+五档 effort 为 **low / medium / high / xhigh / max**。从 low 到 max，Code++、OSWorld v2.1、Frontier Finance 分别提分 18.3 / 10.6 / 7.4，对应输出 token 约 1.5× / 1.9× / 5.7×——金融场景多花 5.7 倍 token 只多换 7.4 分，边际递减明显。
+
+<M4EffortFigure />
+
+*图 4：五档 effort 的质量-成本 trade-off；数字出自 TR Fig.28，是训练/评测构造，不等同于 API 产品侧的档位命名。*
+
+## 6. Scale-in：MOPD 多教师在策略蒸馏
+
+这是本篇的概念枢纽。先打个比方：传统离线蒸馏像老师把自己的满分作文集印给学生背，可学生背的句子未必出现在自己的考场上；MOPD 则是学生先自己动笔写卷子，老师只在**学生自己写出的每一句话**上打分批注，学生在自己真实会走到的地方被纠正。
+
+围栏要讲清三件事：老师不替学生写、也不跑环境；老师不交全词表的答卷，只对学生采样出的 token 给 log-prob；因为学生自采样，训练分布一直在漂移，这正是后面要调 Muon 动量、要控制轨迹陈旧度的原因。
+
+规范机制（TR Eq.32–34）：学生 on-policy 采样轨迹，冻结的所属领域专家在完全相同上下文下，对同一批 sampled token 做 batched prefill 打分；原始差距为 $\Delta_t=\log\pi_E-\log\pi_{roll}$，蒸馏优势取 $\mathrm{clip}(\Delta_t,-c_A^-,c_A^+)$，除裁剪外**不归一化、不中心化**；损失就是把 CISPO 里的任务优势替换成这个蒸馏优势。
+
+<M4MopdFigure />
+
+*图 5：一个 batch 的信号回路——学生采样、专家只对采样 token 打分、clip 后替换任务优势。*
+
+每个样本只路由给所属领域的单一专家；领域采样权重依据四个信号调整：专家在本领域的提升、OOD 表现、token 效率，以及学生吸收该能力所需的梯度预算（难吸收的给更多 token 份额，容易迁移的及早减量）。专家只通过 forward token scoring 参与，因此新专家可以在不同 stage 间热插拔，不必从零重启整合。
+
+训练稳定性上有个反直觉的数字：Muon 默认动量 $\beta=0.95$ 在 on-policy 漂移分布下会早期过冲、稳态天花板更低；改成 **0.80** 后，log-prob gap 平台从约 −0.060 改善到约 −0.048，再降到 0.50 没有额外收益。由于 Nesterov 前瞻，当前梯度在线性权重中的实际占比是 $1-\beta^2$，β=0.80 时约为 36%。
+
+最后是 staged horizon expansion。它的动机有三条：学生与专家的差距大量集中在轨迹早期、尾部长程行为分布外、短轨迹阶段能以便宜的算力先闭合大部分差距。于是先在 prefix 阶段用约 10–15% 的 GPU 小时闭合 80% 以上差距，再逐步延长 horizon 恢复尾部行为；每个 stage 开始时重新选择学生初始化、活跃专家集、数据、horizon 与采样权重，训练中监控 benchmark、对专家的 log-prob gap、轨迹保留率与各领域有效 token 份额。
+
+## 7. Forge：让 28 专家并行跑得动的基础设施
+
+算法之外，MOPD 能落地靠 Forge。这里只留四个主角，其余工程细节折叠。
+
+<M4ForgeFigure />
+
+*图 6：预测式调度、专家打分节点、fast lane 与 checkpoint 服务共同支撑 scale-out/scale-in。*
+
+**预测式 rollout 调度**：AFlow 每 5 秒上报会话状态与预测，调度器据此提前决定 prefill/decode 拆分；P/D 原地热切换需 5–10 秒。相对固定 P/D 拆分，有效 rollout 吞吐提升 51%；相对反应式滞后切换提升 13%——这是两个不同基线，不能合并成一个数字。
+
+**Fast-lane 半异步 RL**：训练窗口开始后，少量 Fast MegaEngine 节点承接残余 straggler，直接迁移 KV、记录分段 policy version 与 log-prob 做 off-policy 校正；相对未做该协同的生产配置，P90/P99 off-policy staleness 分别降低 37% / 68%。
+
+**Checkpoint 服务**：单次 MOPD 实验可同时跑 40+ 垂直专家，从文件系统直接加载权重单次切换超过 100 秒；预加载加 RDMA 取分片后，3T 参数模型切权降到 10 秒以内，压缩的权重 delta 只有完整 checkpoint 的 1%–10%。
+
+**AFlow**：零侵入接入 Claude Code、Codex 等黑盒 harness，经兼容 OpenAI/Anthropic 协议的网关绑定训练 token。
+
+<Expand title="展开：其余加速与稳定性数字（均对明确基线）">
+
+- Rollout-driven EPLB：相对无 EPLB 基线，训练效率约 +15%、rollout decode 吞吐 +18%、小 EP 下 prefill +6%。
+- DSpark + RAR：冻结 draft 的 EAL 从前 10 步均值 4.42 漂到后 10 步 4.23（这是冻结草稿自身的衰退，不是方案成绩）；无 RAR 的联合训练与冻结基线几乎重合，加 RAR 后 EAL 稳定在 4.4–4.6。
+- 共享 ViT/projector 嵌入后，多模态 RL 端到端吞吐平均 +4.6%。
+- 容错：每步异步快照最多丢一个 iteration；进程崩溃后 HBM 权重句柄约 7 秒回收；standby 节点平时跑低优先级 rollout。
+- 训练侧另有 UltraEP 实时冗余专家、ViT 三层负载均衡、基于 MagiAttention 的 MSA2 长上下文 CP 与 KL backward prefetch、以及用 MGraph 做全 rank 依赖图根因分析（TR §3.2）。
+
+</Expand>
+
+## 8. 评测、成本与局限
+
+技术报告 Table 2 共 30 个基准，M4 在其中 27 项取得所列开源模型最高分。开源对比对象是 Kimi K3.1 Pro、DeepSeek-V4.1-Flash-1017、GLM-5.3；闭源阵营包括 Claude Fable 5.2、Claude Opus 5.5、GPT-6.2 Sol、Gemini 4 Neon。要同时看两层：M4 的 FrontierCode-AA 2.0 为 33.0（开源第一），但闭源最高已到 48.8；Terminal Bench 4.1 得 56.6，落后 Kimi 的 68.2。金融 7 项全部开源第一，是其相对优势最集中的领域。榜单分数的正确读法见[《大模型评测》](/blog/大模型评测-分数是怎么来的/)。
+
+成本口径有两个版本，必须并列标源：技术报告称全部 28 个专家 track 加 MOPD 整合所消耗的 RL 算力，约为预训练预算的 **21%**；官方博客的表述是 **20%**，同篇还称计划把这一比例提升到 50%。此外 mid-training 约为预训练预算的 20%，RSI 约占研发总算力 15%——最后这个 15% **仅见于官方博客，技术报告没有**。
+
+真实任务里，仓库审计在 10 个生产仓库上把 ground truth 扩到 556 个漏洞（198 个历史 CVE + 358 个新确认），Claude Code harness 无引导单轮 Pass@1 48.2%、F₂ 52.4%、Pass@3 70.9%。注意：**密码分析与这 10 个仓库审计都使用了内部 cybersecurity checkpoint**，不是公开版能力；公开版因此弱化了部分网安能力，另向合规机构提供 Cyber 版本。
+
+局限不要只记最后一条。报告第 7 章至少承认：与前沿闭源模型在软件开发等能力上仍有差距；推理努力分配与 agent 可靠性不足（产物与声明的一致性）；实用 computer use 的多轮开销与 Windows 桌面焦点问题；科学能力的广度深度不足。最后一条与本篇最相关：**多教师行为存在冲突，MOPD 整合后的模型未必达到单项专家的最佳性能与 token 效率**——scale-in 不是无损相加。
+
+## 9. 自测
+
+**Q1. YaRN 扩展 1M 上下文时，scale factor 为什么不能逐阶段复利？**
+
+<Expand title="查看答案">
+
+每个阶段的 scale factor 都相对原始 24K 预训练长度设定，而不是在上一阶段已拉长的上下文上再乘一次，避免 rotary 频率被重复缩放。每阶段还会重置 optimizer state，并按长度桶调整采样比例。
+
+</Expand>
+
+**Q2. MSynth 的 Harbor 三元组分别是什么？Verifier 为什么要对策略隐藏？**
+
+<Expand title="查看答案">
+
+Query 是与解法无关的用户目标，World 是隔离可复现的执行环境，Verifier 是可执行断言/测试/评分 rubric。隐藏 Verifier 是为了防止策略针对评分器投机或 hack，保证 reward 反映真实任务完成度。
+
+</Expand>
+
+**Q3. CISPO 的 clip 为什么要包在 stop-gradient 里？**
+
+<Expand title="查看答案">
+
+截断只负责 rescale 梯度，不让被截断的重要性比本身再产生梯度；配合按组内全部轨迹 token 总数归一化，使不同长度轨迹的每个 token 等权，避免大偏离 token 主导更新。
+
+</Expand>
+
+**Q4. 联合惩罚里为什么要求 $C_{max}<1$？**
+
+<Expand title="查看答案">
+
+二值奖励下，只要惩罚上限小于 1，任何成功样本的 shaped reward 仍高于任何失败样本，保证正负样本的排序不被惩罚翻转；惩罚只在成功或失败各自内部调整顺序，从而在不牺牲任务正确性的前提下压缩推理 token 与交互轮数。
+
+</Expand>
+
+**Q5（辨析）. MOPD 就是传统离线蒸馏换了个名字，对吗？**
+
+<Expand title="查看答案">
+
+不对。传统离线蒸馏在固定数据集上拟合教师输出；MOPD 由学生 on-policy 自采样轨迹，冻结专家只对学生实际采样出的 token 做前向打分，优势 clip 后不归一化、不中心化，也不混 outcome reward。专家不跑环境、不提供全词表 logits，并可在 stage 间热插拔。
+
+</Expand>
+
+**Q6（加分）. 为什么 Muon 的动量要从 0.95 降到 0.80？这与 on-policy 有什么关系？**
+
+<Expand title="查看答案">
+
+on-policy 分布持续漂移，默认高动量会让弱而持久的偏置被 Newton–Schulz 放大成漂移，异步 rollout 下的惯性过冲也难纠正。实测 β=0.80 把 log-prob gap 平台从约 −0.060 改善到 −0.048；再降到 0.50 无额外收益。
+
+</Expand>
+
+---
+
+## 参考资料
+
+**论文与官方资料**
+
+1. MiniMax, *MiniMax-M4: Scaling Model Intelligence Under Compute Constraints*, 2026. [arXiv:2612.11484](https://arxiv.org/abs/2612.11484)（§4 预训练、§5 mid-training、§6 post-training）
+2. MiniMax, *Forge V2.0: Cluster-Scale Agentic RL Systems and Algorithms Behind MiniMax M4*, 2026. [HuggingFace 官方博客](https://huggingface.co/blog/MiniMaxAI/forge-v2)
+3. MiniMax 官方发布博客 minimax.cn/blog/m4（RL 算力 20%、计划提至 50%、RSI 约 15% 的出处）
+
+**站内延伸**
+
+- [MiniMax-M4 拆解（一）：MSA2 稀疏注意力与 MoE 架构](/blog/minimax-m4-1-msa2稀疏注意力与moe架构/)
+- [MiniMax-M4 拆解（二）：MFlashKV 与 KV 的 SSD 卸载](/blog/minimax-m4-2-mflashkv把kv缓存卸到ssd/)
+- [投机解码：小模型打草稿，大模型一次批改](/blog/投机解码-小模型打草稿大模型一次批改/)（EAL、接受率与 DSpark）
+- [大模型评测：分数是怎么来的](/blog/大模型评测-分数是怎么来的/)（如何读 benchmark 与 pass@k）
+- [PD 分离：把 Prefill 和 Decode 拆开部署](/blog/pd分离-把prefill和decode拆开部署/)（P/D 资源池与 goodput）
