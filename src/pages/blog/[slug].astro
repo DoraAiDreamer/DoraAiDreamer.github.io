@@ -18,5 +18,16 @@ const fmt = post.data.date.toISOString().slice(0, 10);
     {post.data.subtitle && <p class="sub">{post.data.subtitle}</p>}
     <p class="when">{post.data.author} · {fmt} · {post.data.category}</p>
     <Content />
+    {post.data.tags.length > 0 && (
+      <div class="post-tags-block">
+        <div class="post-tags-title">本文标签 · 点击检索同标签文章</div>
+        <div class="post-tags-list">
+          {post.data.tags.map((t) => (
+            <a href={`/tags/?t=${encodeURIComponent(t)}`}>{t}</a>
+          ))}
+        </div>
+        <a class="post-tags-more" href="/tags/">查看全部标签 →</a>
+      </div>
+    )}
   </article>
 </BaseLayout>

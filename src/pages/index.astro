@@ -25,23 +25,32 @@ const fmt = (d: Date) => d.toISOString().slice(0, 10);
     <p>大数据 · Java · 机器学习 · 大模型源码与推理加速——一份持续更新、重图解、可交互的学习笔记。</p>
   </header>
 
-  <a class="banner" href="/inference/">
-    <div class="ico">⚡</div>
-    <div>
-      <b>大模型怎么做到又快又省？· 推理加速实战</b>
-      <span>vLLM 源码精讲 · PagedAttention / KV Cache / 分布式 · 24 篇站内直接读</span>
-    </div>
-    <div class="arrow">→</div>
-  </a>
-
-  <a class="banner banner-models" href="/models/">
-    <div class="ico">🧬</div>
-    <div>
-      <b>新模型的结构变在哪？· 最新模型结构图鉴</b>
-      <span>Qwen3.8 / DeepSeek-V4 / GLM-5.2 / Kimi-K3 · 逐层排布可交互，悬停看每一层</span>
-    </div>
-    <div class="arrow">→</div>
-  </a>
+  <div class="entry-grid">
+    <a class="entry-card entry-inference" href="/inference/">
+      <div class="entry-ico">⚡</div>
+      <div class="entry-body">
+        <div class="entry-title">推理加速实战</div>
+        <div class="entry-desc">vLLM 源码精讲 · PagedAttention / KV Cache / 分布式</div>
+      </div>
+      <div class="entry-arrow">→</div>
+    </a>
+    <a class="entry-card entry-models" href="/models/">
+      <div class="entry-ico">🧬</div>
+      <div class="entry-body">
+        <div class="entry-title">最新模型结构图鉴</div>
+        <div class="entry-desc">Qwen3.8 / DeepSeek-V4 / GLM-5.2 / Kimi-K3 · 逐层可交互</div>
+      </div>
+      <div class="entry-arrow">→</div>
+    </a>
+    <a class="entry-card entry-tags" href="/tags/">
+      <div class="entry-ico">🏷</div>
+      <div class="entry-body">
+        <div class="entry-title">标签检索</div>
+        <div class="entry-desc">vLLM / KV Cache / MiniMax M4 · 多选标签捞出整个系列</div>
+      </div>
+      <div class="entry-arrow">→</div>
+    </a>
+  </div>
 
   {cats.map(({ key, icon, anchor, desc }) => {
     const items = posts.filter((p) => p.data.category === key);
@@ -64,7 +73,9 @@ const fmt = (d: Date) => d.toISOString().slice(0, 10);
               <p>{p.data.subtitle ?? p.data.category}</p>
               <div class="meta">
                 <span style="margin-right:8px">🗓 {fmt(p.data.date)}</span>
-                {p.data.tags.slice(0, 3).map((t) => <span class="tag">{t}</span>)}
+                {p.data.tags.slice(0, 3).map((t) => (
+                  <span class="tag tag-link" data-href={`/tags/?t=${encodeURIComponent(t)}`} role="link" tabindex="0">{t}</span>
+                ))}
               </div>
               <span class="go">阅读全文 →</span>
             </a>
@@ -73,4 +84,17 @@ const fmt = (d: Date) => d.toISOString().slice(0, 10);
       </section>
     );
   })}
+
+<script>
+  // 卡片内标签：点击跳转标签检索页（阻止冒泡，避免触发卡片跳转）
+  document.querySelectorAll('.tag-link').forEach((el) => {
+    const go = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const href = el.getAttribute('data-href');
+      if (href) location.href = href;
+    };
+    el.addEventListener('click', go);
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { go(e); } });
+  });
+</script>
 </BaseLayout>

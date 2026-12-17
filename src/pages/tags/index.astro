@@ -1,0 +1,209 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+
+// 构建标签 → 文章 的倒排索引（构建时一次性算好，渲染成 JSON 注入页面）
+const posts = (await getCollection('blog')).sort(
+  (a, b) => b.data.date.valueOf() - a.data.date.valueOf()
+);
+
+const tagCount = new Map<string, number>();
+for (const p of posts) {
+  for (const t of p.data.tags) tagCount.set(t, (tagCount.get(t) ?? 0) + 1);
+}
+
+// 标签按「频次降序 → 字母/拼音序」稳定排序，让高频系列标签排在前面
+const tags = [...tagCount.entries()].sort((a, b) => {
+  if (b[1] !== a[1]) return b[1] - a[1];
+  return a[0].localeCompare(b[0], 'zh-Hans');
+});
+
+const fmt = (d: Date) => d.toISOString().slice(0, 10);
+
+// 注入客户端的数据：每篇文章的 id / title / subtitle / category / date / tags / tag 分类图标
+const catIcon: Record<string, string> = {
+  '大模型': '🧠', 'vLLM 调度': '⚙️', '机器学习': '🤖', '大数据': '📊', '网络与安全': '🔒', '工具与其他': '🛠️',
+};
+const payload = posts.map((p) => ({
+  id: p.id,
+  title: p.data.title,
+  subtitle: p.data.subtitle ?? p.data.category,
+  category: p.data.category,
+  icon: catIcon[p.data.category] ?? '📚',
+  date: fmt(p.data.date),
+  tags: p.data.tags,
+}));
+const tagList = tags.map(([t, c]) => ({ t, c }));
+---
+
+<BaseLayout title="标签检索" description="按标签筛选全站文章——vLLM、KV Cache、MiniMax 等系列一目了然">
+  <article class="post tag-page">
+    <h1>🏷 标签检索</h1>
+    <p class="sub">全站 {posts.length} 篇文章 · {tags.length} 个标签 · 可多选筛选，点击同一标签两次取消</p>
+
+    <div class="tag-toolbar">
+      <input id="tag-search" type="search" placeholder="搜索标签名（如 vLLM、注意力、MoE）…" autocomplete="off" />
+      <button id="tag-clear" type="button" class="tag-clear">清空筛选</button>
+    </div>
+
+    <div id="tag-cloud" class="tag-cloud">
+      {tagList.map(({ t, c }) => (
+        <button
+          type="button"
+          class="tag-chip"
+          data-tag={t}
+          data-count={c}
+          data-norm={t.toLowerCase()}
+        >
+          <span class="chip-name">{t}</span><span class="chip-count">{c}</span>
+        </button>
+      ))}
+    </div>
+
+    <div class="tag-result-head">
+      <span id="result-summary" class="result-summary">未选择标签 · 共 {posts.length} 篇</span>
+    </div>
+    <div id="tag-results" class="tag-grid">
+      {payload.map((p) => (
+        <a class="card tag-result" href={`/blog/${p.id}/`} data-tags={JSON.stringify(p.tags)}>
+          <div class="card-top">
+            <span class="card-ico">{p.icon}</span>
+            <span class="card-kind">博客</span>
+          </div>
+          <h3>{p.title}</h3>
+          <p>{p.subtitle}</p>
+          <div class="meta">
+            <span style="margin-right:8px">🗓 {p.date}</span>
+            {p.tags.slice(0, 3).map((t) => (
+              <span class="tag tag-link" data-tag={t} role="link" tabindex="0">{t}</span>
+            ))}
+          </div>
+          <span class="go">阅读全文 →</span>
+        </a>
+      ))}
+    </div>
+  </article>
+
+  <script is:inline define:vars={{ payload, tagList }}>
+    (function () {
+      const cloud = document.getElementById('tag-cloud');
+      const grid = document.getElementById('tag-results');
+      const summary = document.getElementById('result-summary');
+      const search = document.getElementById('tag-search');
+      const clearBtn = document.getElementById('tag-clear');
+      const selected = new Set(); // 选中的标签
+
+      function escapeHtml(s) {
+        return s.replace(/[&<>"']/g, (m) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[m]));
+      }
+
+      // 按 URL ?t=tag1&t=tag2 预筛选（支持从文章页 / 首页跳转带参）
+      try {
+        const params = new URLSearchParams(location.search);
+        for (const v of params.getAll('t')) {
+          // 大小写不敏感匹配已注入的标签
+          const hit = tagList.find((x) => x.t.toLowerCase() === v.toLowerCase());
+          if (hit) selected.add(hit.t);
+        }
+      } catch (e) {}
+
+      function renderCloud() {
+        const q = (search.value || '').trim().toLowerCase();
+        const chips = cloud.querySelectorAll('.tag-chip');
+        let visible = 0;
+        chips.forEach((chip) => {
+          const norm = chip.dataset.norm || '';
+          const show = !q || norm.includes(q);
+          chip.style.display = show ? '' : 'none';
+          if (show) visible++;
+          chip.classList.toggle('selected', selected.has(chip.dataset.tag));
+        });
+      }
+
+      function applyFilter() {
+        const cards = grid.querySelectorAll('.tag-result');
+        let hit = 0;
+        cards.forEach((card) => {
+          let tags = [];
+          try { tags = JSON.parse(card.dataset.tags || '[]'); } catch (e) {}
+          const match = selected.size === 0 || tags.some((t) => selected.has(t));
+          card.style.display = match ? '' : 'none';
+          if (match) hit++;
+        });
+
+        if (selected.size === 0) {
+          summary.textContent = '未选择标签 · 共 ' + payload.length + ' 篇';
+        } else {
+          const names = [...selected].map(escapeHtml).join('、');
+          summary.innerHTML = '已选 ' + selected.size + ' 个标签：' + names +
+            ' · 命中 ' + hit + ' 篇';
+        }
+
+        // 无结果提示
+        let empty = grid.querySelector('.tag-empty');
+        if (hit === 0) {
+          if (!empty) {
+            empty = document.createElement('p');
+            empty.className = 'tag-empty';
+            grid.appendChild(empty);
+          }
+          empty.textContent = selected.size
+            ? '没有同时包含这些标签的文章，试试减少筛选条件。'
+            : '没有匹配的文章。';
+        } else if (empty) {
+          empty.remove();
+        }
+
+        // 同步 URL（便于分享 / 刷新保留）
+        try {
+          const url = new URL(location.href);
+          url.searchParams.delete('t');
+          selected.forEach((t) => url.searchParams.append('t', t));
+          history.replaceState(null, '', url);
+        } catch (e) {}
+
+        renderCloud();
+      }
+
+      cloud.addEventListener('click', (e) => {
+        const chip = e.target.closest('.tag-chip');
+        if (!chip) return;
+        const t = chip.dataset.tag;
+        if (selected.has(t)) selected.delete(t);
+        else selected.add(t);
+        applyFilter();
+      });
+
+      search.addEventListener('input', renderCloud);
+
+      clearBtn.addEventListener('click', () => {
+        selected.clear();
+        search.value = '';
+        applyFilter();
+      });
+
+      // 结果卡片内的标签：点击 = 选中该标签并筛选（比跳转更顺滑，留在本页）
+      grid.addEventListener('click', (e) => {
+        const link = e.target.closest('.tag-link');
+        if (!link) return;
+        e.preventDefault(); e.stopPropagation();
+        const t = link.dataset.tag;
+        if (t && !selected.has(t)) { selected.add(t); applyFilter(); }
+        // 滚动回顶部标签云，让用户看到选中态
+        cloud.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      grid.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const link = e.target.closest('.tag-link');
+        if (!link) return;
+        e.preventDefault(); e.stopPropagation();
+        const t = link.dataset.tag;
+        if (t && !selected.has(t)) { selected.add(t); applyFilter(); cloud.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      });
+
+      applyFilter();
+    })();
+  </script>
+</BaseLayout>
